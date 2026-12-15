@@ -1,0 +1,83 @@
+package com.tripmic.app
+
+import android.content.Context
+import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+
+/** t = start time in ms, or -1 when the lyrics are plain text without timing. */
+data class LrcLine(val t: Long, val text: String)
+
+object Lrc {
+    private val stamp = Regex("\\[(\\d{1,3}):(\\d{2})(?:[.:](\\d{1,3}))?]")
+    private val offsetTag = Regex("^\\[offset:\\s*([+-]?\\d+)]", RegexOption.IGNORE_CASE)
+    private val metaTag = Regex("^\\[[a-zA-Z]+:.*]$")
+
+    fun parse(src: String): List<LrcLine> {
+        var offset = 0L
+        val out = ArrayList<LrcLine>()
+        for (raw in src.lines()) {
+            val line = raw.trim().removePrefix("\uFEFF")
+            if (line.isEmpty()) continue
+            val om = offsetTag.find(line)
+            if (om != null) { offset = om.groupValues[1].toLong(); continue }
+            val ms = stamp.findAll(line).toList()
+            if (ms.isEmpty()) {
+                if (!metaTag.matches(line)) out.add(LrcLine(-1, line))
+                continue
+            }
+            val text = line.substring(ms.last().range.last + 1).trim()
+            for (m in ms) {
+                val mm = m.groupValues[1].toLong(); val ss = m.groupValues[2].toLong()
+                val frac = m.groupValues[3]
+                val f = if (frac.isEmpty()) 0L else frac.padEnd(3, '0').take(3).toLong()
+                out.add(LrcLine((mm * 60000 + ss * 1000 + f - offset).coerceAtLeast(0), text))
+            }
+        }
+        return if (out.any { it.t >= 0 }) out.filter { it.t >= 0 }.sortedBy { it.t } else out
+    }
+
+    fun toLrc(title: String, lines: List<LrcLine>): String =
+        "[ti:$title]\n" + lines.joinToString("\n") { "[%02d:%02d.%02d]%s".format(it.t / 60000, it.t / 1000 % 60, it.t % 1000 / 10, it.text) }
+}
+
+object LyricsStore {
+    private val titleTag = Regex("\\[ti:(.*)]")
+
+    private fun dir(ctx: Context) = File(ctx.filesDir, "lyrics").apply { mkdirs() }
+    private fun key(title: String) = title.lowercase().filter { it.isLetterOrDigit() }.ifEmpty { "untitled" }
+
+    fun load(ctx: Context, title: String): String? =
+        File(dir(ctx), key(title) + ".lrc").takeIf { it.exists() }?.readText()
+
+    fun save(ctx: Context, title: String, text: String) {
+        val body = if (titleTag.containsMatchIn(text)) text else "[ti:$title]\n$text"
+        File(dir(ctx), key(title) + ".lrc").writeText(body)
+    }
+
+    fun delete(ctx: Context, title: String) { File(dir(ctx), key(title) + ".lrc").delete() }
+
+    /** (title, full text) of every saved lyric file. */
+    fun all(ctx: Context): List<Pair<String, String>> =
+        (dir(ctx).listFiles() ?: emptyArray()).map { f ->
+            val t = f.readText()
+            val title = titleTag.find(t)?.groupValues?.get(1)?.trim()?.ifEmpty { null } ?: f.nameWithoutExtension
+            title to t
+        }.sortedBy { it.first.lowercase() }
+
+    private fun str(j: JSONObject, k: String) = if (j.isNull(k)) "" else j.optString(k, "")
+
+    /** Needs internet. Returns synced lyrics if available, else plain lyrics, else null. */
+    fun fetch(title: String, artist: String): String? = try {
+        val u = URL("https://lrclib.net/api/get?track_name=${URLEncoder.encode(title, "UTF-8")}&artist_name=${URLEncoder.encode(artist, "UTF-8")}")
+        val c = u.openConnection() as HttpURLConnection
+        c.connectTimeout = 6000; c.readTimeout = 8000
+        c.setRequestProperty("User-Agent", "TripMic/1.0")
+        if (c.responseCode != 200) null else {
+            val j = JSONObject(c.inputStream.bufferedReader().readText())
+            str(j, "syncedLyrics").ifBlank { str(j, "plainLyrics") }.ifBlank { null }
+        }
+    } catch (e: Exception) { null }
+}

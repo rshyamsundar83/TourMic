@@ -1,0 +1,275 @@
+package com.tripmic.app
+
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.log10
+import kotlin.math.pow
+import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.math.tanh
+
+/** RBJ biquad filter. */
+class Biquad {
+    private var b0 = 1f; private var b1 = 0f; private var b2 = 0f
+    private var a1 = 0f; private var a2 = 0f
+    private var z1 = 0f; private var z2 = 0f
+
+    private fun set(nb0: Double, nb1: Double, nb2: Double, na0: Double, na1: Double, na2: Double) {
+        b0 = (nb0 / na0).toFloat(); b1 = (nb1 / na0).toFloat(); b2 = (nb2 / na0).toFloat()
+        a1 = (na1 / na0).toFloat(); a2 = (na2 / na0).toFloat()
+    }
+
+    fun highpass(sr: Int, fc: Double, q: Double = 0.7071) {
+        val w = 2 * PI * fc / sr; val c = cos(w); val al = sin(w) / (2 * q)
+        set((1 + c) / 2, -(1 + c), (1 + c) / 2, 1 + al, -2 * c, 1 - al)
+    }
+
+    fun peaking(sr: Int, f0: Double, q: Double, gainDb: Double) {
+        val a = 10.0.pow(gainDb / 40); val w = 2 * PI * f0 / sr; val c = cos(w); val al = sin(w) / (2 * q)
+        set(1 + al * a, -2 * c, 1 - al * a, 1 + al / a, -2 * c, 1 - al / a)
+    }
+
+    fun reset() { z1 = 0f; z2 = 0f }
+
+    fun process(x: Float): Float {
+        val y = b0 * x + z1
+        z1 = b1 * x - a1 * y + z2
+        z2 = b2 * x - a2 * y
+        return y
+    }
+}
+
+/** Small Freeverb-style reverb (4 combs + 2 allpass). */
+class Reverb {
+    private class Comb(n: Int) {
+        val buf = FloatArray(n); var i = 0; var s = 0f
+        fun p(x: Float): Float {
+            val o = buf[i]; s = o * 0.8f + s * 0.2f; buf[i] = x + s * 0.84f
+            if (++i == buf.size) i = 0
+            return o
+        }
+    }
+    private class Allpass(n: Int) {
+        val buf = FloatArray(n); var i = 0
+        fun p(x: Float): Float {
+            val b = buf[i]; buf[i] = x + b * 0.5f
+            if (++i == buf.size) i = 0
+            return b - x
+        }
+    }
+    private val combs = intArrayOf(1557, 1617, 1491, 1422).map { Comb(it) }
+    private val aps = intArrayOf(225, 556).map { Allpass(it) }
+
+    fun process(x: Float): Float {
+        val inp = x * 0.25f
+        var s = 0f
+        for (c in combs) s += c.p(inp)
+        for (a in aps) s = a.p(s)
+        return s
+    }
+}
+
+class Echo(sr: Int) {
+    private val buf = FloatArray(sr * 28 / 100); private var i = 0
+    fun process(x: Float): Float {
+        val d = buf[i]; buf[i] = x + d * 0.4f
+        if (++i == buf.size) i = 0
+        return d
+    }
+}
+
+/** Two-tap crossfaded delay-line pitch shifter (ratio 1.0 = no change). */
+class PitchShifter {
+    private val size = 2048
+    private val win = 1024f
+    private val buf = FloatArray(size)
+    private var w = 0
+    private var phase = 0f
+
+    private fun read(d: Float): Float {
+        var p = w - d
+        if (p < 0f) p += size
+        val i = p.toInt() % size
+        val f = p - p.toInt()
+        val i2 = if (i + 1 == size) 0 else i + 1
+        return buf[i] * (1 - f) + buf[i2] * f
+    }
+
+    fun process(x: Float, ratio: Float): Float {
+        buf[w] = x
+        var pb = phase + 0.5f
+        if (pb >= 1f) pb -= 1f
+        val ga = 1f - abs(2f * phase - 1f)
+        val gb = 1f - abs(2f * pb - 1f)
+        val y = read(phase * win) * ga + read(pb * win) * gb
+        phase += (1f - ratio) / win
+        if (phase >= 1f) phase -= 1f
+        if (phase < 0f) phase += 1f
+        if (++w == size) w = 0
+        return y
+    }
+}
+
+/**
+ * Automatic feedback (howl) suppressor.
+ * Watches for a narrow tone that keeps growing and drops a notch filter on it; notches expire after 30 s.
+ */
+class FeedbackGuard(private val sr: Int) {
+    private val n = 2048
+    private val hop = 1024
+    private val maxNotches = 8
+    private val win = FloatArray(n) { (0.5 - 0.5 * cos(2.0 * PI * it / (n - 1))).toFloat() }
+    private val cosT = DoubleArray(n / 2) { cos(-2.0 * PI * it / n) }
+    private val sinT = DoubleArray(n / 2) { sin(-2.0 * PI * it / n) }
+    private val ring = FloatArray(n)
+    private var pos = 0
+    private var sinceHop = 0
+    private val re = FloatArray(n)
+    private val im = FloatArray(n)
+    private val mag = FloatArray(n / 2)
+    private val filters = Array(maxNotches) { Biquad() }
+    private val freq = DoubleArray(maxNotches)
+    private val gains = DoubleArray(maxNotches)
+    private val life = IntArray(maxNotches)
+    private var lastPeak = -10
+    private var lastMag = 0f
+    private var runStart = 0f
+    private var persist = 0
+    var level: Guard = Guard.STRONG
+
+    val activeNotches: Int get() = life.count { it > 0 }
+
+    fun process(x: Float): Float {
+        if (level == Guard.OFF) return x
+        ring[pos] = x
+        if (++pos == n) pos = 0
+        if (++sinceHop >= hop) { sinceHop = 0; analyze() }
+        var y = x
+        for (i in 0 until maxNotches) if (life[i] > 0) y = filters[i].process(y)
+        return y
+    }
+
+    private fun analyze() {
+        for (i in 0 until maxNotches) if (life[i] > 0) life[i]--
+        for (i in 0 until n) { re[i] = ring[(pos + i) % n] * win[i]; im[i] = 0f }
+        fft()
+        val lo = (200.0 * n / sr).toInt()
+        val hi = (8000.0 * n / sr).toInt()
+        var peak = lo
+        var sum = 0f
+        for (k in lo..hi) {
+            val m = sqrt(re[k] * re[k] + im[k] * im[k]); mag[k] = m; sum += m
+            if (m > mag[peak]) peak = k
+        }
+        val mean = sum / (hi - lo + 1)
+        val pm = mag[peak]
+        val db = 20f * log10(pm / (n / 4f) + 1e-9f)
+        val strong = level == Guard.STRONG
+        val tonal = pm > (if (strong) 10f else 16f) * mean && db > (if (strong) -48f else -40f) && peak > lo && peak < hi
+        val same = abs(peak - lastPeak) <= 1
+        if (tonal && same && pm >= lastMag * 0.97f) persist++
+        else { persist = if (tonal) 1 else 0; runStart = pm }
+        lastPeak = if (tonal) peak else -10
+        lastMag = pm
+        val need = if (strong) 4 else 10
+        val rise = if (strong) 1.4f else 2.0f
+        val loud = db > -10f && persist >= 3 && pm >= runStart * 1.2f
+        if ((persist >= need && pm >= runStart * rise) || loud) {
+            addNotch(peak); persist = 0; lastPeak = -10
+        }
+    }
+
+    private fun addNotch(bin: Int) {
+        val a = mag[bin - 1]; val b = mag[bin]; val c = mag[bin + 1]
+        val den = a - 2 * b + c
+        val delta = if (abs(den) > 1e-9f) (0.5f * (a - c) / den).coerceIn(-0.5f, 0.5f) else 0f
+        val f = (bin + delta) * sr.toDouble() / n
+        var slot = -1
+        for (i in 0 until maxNotches) if (life[i] > 0 && abs(freq[i] - f) < f * 0.03) { slot = i; break }
+        val fresh = slot < 0
+        if (fresh) slot = (0 until maxNotches).firstOrNull { life[it] == 0 } ?: (0 until maxNotches).minByOrNull { life[it] }!!
+        gains[slot] = if (fresh) (if (level == Guard.STRONG) -16.0 else -10.0) else (gains[slot] - 4.0).coerceAtLeast(-30.0)
+        freq[slot] = f
+        filters[slot].peaking(sr, f, 25.0, gains[slot])
+        if (fresh) filters[slot].reset()
+        life[slot] = 30 * sr / hop
+    }
+
+    private fun fft() {
+        var j = 0
+        for (i in 1 until n) {
+            var bit = n shr 1
+            while ((j and bit) != 0) { j = j xor bit; bit = bit shr 1 }
+            j = j xor bit
+            if (i < j) {
+                val tr = re[i]; re[i] = re[j]; re[j] = tr
+                val ti = im[i]; im[i] = im[j]; im[j] = ti
+            }
+        }
+        var len = 2
+        while (len <= n) {
+            val half = len / 2; val step = n / len
+            var i = 0
+            while (i < n) {
+                for (k in 0 until half) {
+                    val wr = cosT[k * step]; val wi = sinT[k * step]
+                    val xr = re[i + k + half]; val xi = im[i + k + half]
+                    val vr = (xr * wr - xi * wi).toFloat(); val vi = (xr * wi + xi * wr).toFloat()
+                    re[i + k + half] = re[i + k] - vr; im[i + k + half] = im[i + k] - vi
+                    re[i + k] += vr; im[i + k] += vi
+                }
+                i += len
+            }
+            len = len shl 1
+        }
+    }
+}
+
+/** Whole voice path: gain -> low-cut -> gate -> feedback guard -> effect -> reverb -> limiter. */
+class VoiceChain(private val sr: Int) {
+    private val hp = Biquad(); private var hpHz = -1
+    private val guard = FeedbackGuard(sr)
+    private val reverb = Reverb(); private val echo = Echo(sr); private val shifter = PitchShifter()
+    private var env = 0f; private var gate = 1f; private var hold = 0; private var ph = 0.0
+    var lastInRms = 0f
+    val notches: Int get() = guard.activeNotches
+
+    fun setGuard(g: Guard) { guard.level = g }
+
+    fun process(inp: ShortArray, n: Int, out: ShortArray, c: Config, outGain: Float, lowBatt: Boolean) {
+        if (hpHz != c.highPassHz) { hpHz = c.highPassHz; hp.highpass(sr, hpHz.toDouble()) }
+        val gain = c.micGainPct / 100f
+        val thr = 10.0.pow(c.gateDb / 20.0).toFloat()
+        val wet = if (lowBatt) 0f else c.reverbPct / 100f
+        val fx = if (lowBatt) Fx.NONE else c.fx
+        val holdMax = sr / 4
+        var si = 0f
+        for (i in 0 until n) {
+            var x = inp[i] / 32768f
+            si += x * x
+            x = hp.process(x * gain)
+            if (c.gateOn) {
+                val a = abs(x)
+                env = if (a > env) a else env * 0.9995f
+                if (env > thr) hold = holdMax else if (hold > 0) hold--
+                val target = if (hold > 0) 1f else 0f
+                gate += (target - gate) * (if (target > gate) 0.05f else 0.002f)
+                x *= gate
+            }
+            x = guard.process(x)
+            x = when (fx) {
+                Fx.NONE -> x
+                Fx.ECHO -> x + echo.process(x) * 0.45f
+                Fx.ROBOT -> { ph += 2 * PI * 70 / sr; if (ph > 2 * PI) ph -= 2 * PI; x * (0.35f + 0.65f * sin(ph).toFloat()) }
+                Fx.CHILD -> shifter.process(x, 1.35f)
+                Fx.LOW -> shifter.process(x, 0.75f)
+                Fx.HARMONY -> x * 0.8f + shifter.process(x, 1.26f) * 0.5f
+            }
+            if (wet > 0f) x += reverb.process(x) * wet * 1.5f
+            x = tanh(x) * outGain
+            out[i] = (x * 32767f).toInt().coerceIn(-32768, 32767).toShort()
+        }
+        lastInRms = sqrt(si / n)
+    }
+}

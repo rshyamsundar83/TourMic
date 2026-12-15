@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">TripMic</string>
+    <string name="widget_desc">One-tap mic for announcements and karaoke</string>
+</resources>

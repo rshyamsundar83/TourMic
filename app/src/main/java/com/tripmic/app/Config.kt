@@ -1,0 +1,202 @@
+package com.tripmic.app
+
+import android.content.Context
+import android.content.SharedPreferences
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Calendar
+
+enum class Lang { EN, TA }
+enum class Mode { ANNOUNCE, KARAOKE, BUS }
+enum class Trigger { HOLD, TOGGLE }
+enum class MicSource { PHONE, HEADSET, BLUETOOTH }
+enum class DuckMode { DUCK, PAUSE, NONE }
+enum class Latency(val mult: Int) { LOWEST(1), BALANCED(2), SAFE(4) }
+enum class Guard { OFF, LIGHT, STRONG, AUTO }
+enum class Fx { NONE, ECHO, ROBOT, CHILD, LOW, HARMONY }
+
+/** repeat = 0 means "use the default repeat from Settings". */
+data class Phrase(val text: String, val repeat: Int = 0)
+data class Reminder(val id: Long, val text: String, val everyMin: Int, val atMs: Long)
+
+val DEFAULT_PHRASES = listOf(
+    Phrase("Attention please. We will take a short break in ten minutes."),
+    Phrase("கவனியுங்கள்! பத்து நிமிடங்களில் ஓய்வு இடைவேளை."),
+    Phrase("Everyone, please wear your seat belts."),
+    Phrase("அனைவரும் இருக்கை பெல்ட் அணிந்து கொள்ளுங்கள்."),
+    Phrase("Please keep the volume low, someone is sleeping."),
+    Phrase("தயவுசெய்து சத்தத்தைக் குறைக்கவும், சிலர் தூங்குகிறார்கள்."),
+    Phrase("The next stop is coming soon. Please be ready."),
+    Phrase("அடுத்த நிறுத்தம் விரைவில் வரும். தயாராக இருங்கள்."),
+    Phrase("Please drink some water."),
+    Phrase("அனைவரும் தண்ணீர் குடியுங்கள்."),
+    Phrase("Meal time! Everyone please come."),
+    Phrase("உணவு நேரம்! அனைவரும் வாருங்கள்."),
+)
+
+data class Config(
+    val lang: Lang = Lang.EN,
+    val advanced: Boolean = false,
+    val setupDone: Boolean = false,
+    val mode: Mode = Mode.ANNOUNCE,
+    val trigger: Trigger = Trigger.HOLD,
+    val autoStopSec: Int = 8,          // widget/tile sessions; 0 = never
+    val silenceSens: Int = 40,         // 0..100, higher = quieter sounds count as silence
+    val micSource: MicSource = MicSource.PHONE,
+    val duck: DuckMode = DuckMode.DUCK,
+    val latency: Latency = Latency.LOWEST,
+    val guard: Guard = Guard.AUTO,
+    val systemAec: Boolean = false,
+    val noiseSuppress: Boolean = true,
+    val gateOn: Boolean = true,
+    val gateDb: Int = -50,
+    val highPassHz: Int = 100,
+    val micGainPct: Int = 100,
+    val reverbPct: Int = 0,
+    val fx: Fx = Fx.NONE,
+    val hangMs: Int = 500,
+    val chime: Boolean = true,
+    val ttsRatePct: Int = 100,
+    val ttsRepeat: Int = 1,            // 0 = repeat until stopped
+    val ttsGapSec: Int = 3,
+    val quietOn: Boolean = false,
+    val quietFrom: Int = 22,
+    val quietTo: Int = 6,
+    val quietCapPct: Int = 40,
+    val limitPct: Int = 90,
+    val batterySaver: Boolean = true,
+    val fontSp: Int = 26,
+    val secPerLine: Int = 4,
+    val phrases: List<Phrase> = DEFAULT_PHRASES,
+    val names: List<String> = emptyList(),
+    val favs: List<String> = emptyList(),
+    val recents: List<String> = emptyList(),
+)
+
+fun Config.quietNow(): Boolean {
+    if (!quietOn) return false
+    val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+    return if (quietFrom <= quietTo) h in quietFrom until quietTo else (h >= quietFrom || h < quietTo)
+}
+
+object MicState {
+    val running = MutableStateFlow(false)
+    val speaking = MutableStateFlow(false)
+    val muted = MutableStateFlow(false)
+    val recording = MutableStateFlow(false)
+    val recTick = MutableStateFlow(0)
+    val level = MutableStateFlow(0f)
+    val feedback = MutableStateFlow(0)
+    val message = MutableStateFlow<String?>(null)
+    val reminders = MutableStateFlow<List<Reminder>>(emptyList())
+}
+
+fun tr(en: String, ta: String): String = if (ConfigRepo.config.value.lang == Lang.TA) ta else en
+
+private inline fun <reified T : Enum<T>> SharedPreferences.enumOf(k: String, d: T): T =
+    runCatching { enumValueOf<T>(getString(k, d.name) ?: d.name) }.getOrDefault(d)
+
+private fun SharedPreferences.strList(k: String, d: List<String>): List<String> {
+    val s = getString(k, null) ?: return d
+    return runCatching { val a = JSONArray(s); List(a.length()) { a.getString(it) } }.getOrDefault(d)
+}
+
+private fun SharedPreferences.phraseList(k: String, d: List<Phrase>): List<Phrase> {
+    val s = getString(k, null) ?: return d
+    return runCatching {
+        val a = JSONArray(s)
+        List(a.length()) { val o = a.getJSONObject(it); Phrase(o.getString("t"), o.optInt("r", 0)) }
+    }.getOrDefault(d)
+}
+
+object ConfigRepo {
+    private lateinit var prefs: SharedPreferences
+    private val state = MutableStateFlow(Config())
+    val config: StateFlow<Config> get() = state
+
+    fun init(ctx: Context) {
+        prefs = ctx.getSharedPreferences("tripmic", Context.MODE_PRIVATE)
+        state.value = load()
+    }
+
+    fun update(block: (Config) -> Config) { val c = block(state.value); state.value = c; save(c) }
+
+    fun applyMode(m: Mode) = update { c ->
+        when (m) {
+            Mode.ANNOUNCE -> c.copy(mode = m, trigger = Trigger.HOLD, duck = DuckMode.DUCK, reverbPct = 0, fx = Fx.NONE,
+                gateOn = true, noiseSuppress = true, hangMs = 500)
+            Mode.BUS -> c.copy(mode = m, trigger = Trigger.TOGGLE, duck = DuckMode.DUCK, reverbPct = 0, fx = Fx.NONE,
+                gateOn = true, noiseSuppress = true, guard = Guard.STRONG, hangMs = 900)
+            Mode.KARAOKE -> c.copy(mode = m, trigger = Trigger.TOGGLE, duck = DuckMode.NONE, reverbPct = 25,
+                gateOn = false, noiseSuppress = false, latency = Latency.LOWEST)
+        }
+    }
+
+    fun exportJson(): String {
+        val o = JSONObject()
+        for ((k, v) in prefs.all) o.put(k, v)
+        return o.toString(2)
+    }
+
+    fun importJson(s: String): Boolean = runCatching {
+        val o = JSONObject(s)
+        val e = prefs.edit()
+        for (k in o.keys()) {
+            when (val v = o.get(k)) {
+                is Boolean -> e.putBoolean(k, v)
+                is Int -> e.putInt(k, v)
+                is Long -> e.putInt(k, v.toInt())
+                is String -> e.putString(k, v)
+            }
+        }
+        e.apply()
+        state.value = load()
+        true
+    }.getOrDefault(false)
+
+    private fun load(): Config {
+        val d = Config(); val p = prefs
+        return Config(
+            lang = p.enumOf("lang", d.lang), advanced = p.getBoolean("advanced", d.advanced),
+            setupDone = p.getBoolean("setupDone", d.setupDone), mode = p.enumOf("mode", d.mode),
+            trigger = p.enumOf("trigger", d.trigger), autoStopSec = p.getInt("autoStopSec", d.autoStopSec),
+            silenceSens = p.getInt("silenceSens", d.silenceSens), micSource = p.enumOf("micSource", d.micSource),
+            duck = p.enumOf("duck", d.duck), latency = p.enumOf("latency", d.latency), guard = p.enumOf("guard", d.guard),
+            systemAec = p.getBoolean("systemAec", d.systemAec), noiseSuppress = p.getBoolean("noiseSuppress", d.noiseSuppress),
+            gateOn = p.getBoolean("gateOn", d.gateOn), gateDb = p.getInt("gateDb", d.gateDb),
+            highPassHz = p.getInt("highPassHz", d.highPassHz), micGainPct = p.getInt("micGainPct", d.micGainPct),
+            reverbPct = p.getInt("reverbPct", d.reverbPct), fx = p.enumOf("fx", d.fx), hangMs = p.getInt("hangMs", d.hangMs),
+            chime = p.getBoolean("chime", d.chime), ttsRatePct = p.getInt("ttsRatePct", d.ttsRatePct),
+            ttsRepeat = p.getInt("ttsRepeat", d.ttsRepeat), ttsGapSec = p.getInt("ttsGapSec", d.ttsGapSec),
+            quietOn = p.getBoolean("quietOn", d.quietOn), quietFrom = p.getInt("quietFrom", d.quietFrom),
+            quietTo = p.getInt("quietTo", d.quietTo), quietCapPct = p.getInt("quietCapPct", d.quietCapPct),
+            limitPct = p.getInt("limitPct", d.limitPct), batterySaver = p.getBoolean("batterySaver", d.batterySaver),
+            fontSp = p.getInt("fontSp", d.fontSp), secPerLine = p.getInt("secPerLine", d.secPerLine),
+            phrases = p.phraseList("phrases", d.phrases), names = p.strList("names", d.names),
+            favs = p.strList("favs", d.favs), recents = p.strList("recents", d.recents),
+        )
+    }
+
+    private fun save(c: Config) {
+        val ph = JSONArray(); c.phrases.forEach { ph.put(JSONObject().put("t", it.text).put("r", it.repeat)) }
+        prefs.edit()
+            .putString("lang", c.lang.name).putBoolean("advanced", c.advanced).putBoolean("setupDone", c.setupDone)
+            .putString("mode", c.mode.name).putString("trigger", c.trigger.name).putInt("autoStopSec", c.autoStopSec)
+            .putInt("silenceSens", c.silenceSens).putString("micSource", c.micSource.name).putString("duck", c.duck.name)
+            .putString("latency", c.latency.name).putString("guard", c.guard.name).putBoolean("systemAec", c.systemAec)
+            .putBoolean("noiseSuppress", c.noiseSuppress).putBoolean("gateOn", c.gateOn).putInt("gateDb", c.gateDb)
+            .putInt("highPassHz", c.highPassHz).putInt("micGainPct", c.micGainPct).putInt("reverbPct", c.reverbPct)
+            .putString("fx", c.fx.name).putInt("hangMs", c.hangMs).putBoolean("chime", c.chime)
+            .putInt("ttsRatePct", c.ttsRatePct).putInt("ttsRepeat", c.ttsRepeat).putInt("ttsGapSec", c.ttsGapSec)
+            .putBoolean("quietOn", c.quietOn).putInt("quietFrom", c.quietFrom).putInt("quietTo", c.quietTo)
+            .putInt("quietCapPct", c.quietCapPct).putInt("limitPct", c.limitPct).putBoolean("batterySaver", c.batterySaver)
+            .putInt("fontSp", c.fontSp).putInt("secPerLine", c.secPerLine)
+            .putString("phrases", ph.toString())
+            .putString("names", JSONArray(c.names).toString())
+            .putString("favs", JSONArray(c.favs).toString())
+            .putString("recents", JSONArray(c.recents).toString())
+            .apply()
+    }
+}
