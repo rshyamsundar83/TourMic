@@ -9,6 +9,7 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
+import android.os.Build
 import android.os.Process
 import android.os.SystemClock
 import kotlin.math.log10
@@ -29,7 +30,7 @@ class MicEngine(
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         val cfg = ConfigRepo.config.value
         val am = ctx.getSystemService(AudioManager::class.java)
-        val sr = 48000
+        val sr = am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull() ?: 48000
         val fpb = am.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)?.toIntOrNull() ?: 192
         val chunk = fpb * cfg.latency.mult
         var rec: AudioRecord? = null
@@ -63,7 +64,11 @@ class MicEngine(
                 .setSampleRate(sr).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build()
             val minRec = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
             val r = AudioRecord.Builder()
-                .setAudioSource(if (cfg.systemAec) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.MIC)
+                .setAudioSource(when {
+                    cfg.systemAec -> MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                    Build.VERSION.SDK_INT >= 29 -> MediaRecorder.AudioSource.VOICE_PERFORMANCE   // made for live karaoke: lowest latency, no processing
+                    else -> MediaRecorder.AudioSource.MIC
+                })
                 .setAudioFormat(inFmt).setBufferSizeInBytes(maxOf(minRec, chunk * 4)).build()
             rec = r
             if (r.state != AudioRecord.STATE_INITIALIZED) {
@@ -84,6 +89,10 @@ class MicEngine(
                 .setBufferSizeInBytes(maxOf(minTrk, chunk * 4)).build()
             track = t
             t.setBufferSizeInFrames(chunk * 2)
+            var target = chunk * 2
+            var lastUnder = 0
+            var lastUnderCheck = 0L
+            MicState.appDelayMs.value = ((chunk + t.bufferSizeInFrames) * 1000f / sr).toInt()
 
             val chain = VoiceChain(sr).also { it.setGuard(guard) }
             val inBuf = ShortArray(chunk)
@@ -110,6 +119,17 @@ class MicEngine(
                 }
                 chain.process(inBuf, n, outBuf, ConfigRepo.config.value, if (MicState.muted.value) 0f else outGain, lowBatt)
                 t.write(outBuf, 0, n)
+                // self-tuning: keep the buffer as small as the phone can handle without crackle
+                if (now - lastUnderCheck > 400) {
+                    lastUnderCheck = now
+                    val u = t.underrunCount
+                    if (u > lastUnder && target < chunk * 8) {
+                        target += chunk
+                        t.setBufferSizeInFrames(target)
+                        MicState.appDelayMs.value = ((chunk + t.bufferSizeInFrames) * 1000f / sr).toInt()
+                    }
+                    lastUnder = u
+                }
 
                 if (MicState.recording.value) {
                     if (wav == null) wav = WavWriter.create(ctx, sr)
@@ -141,6 +161,7 @@ class MicEngine(
             if (btOn) AudioRoute.endBluetoothMic(am)
             MicState.level.value = 0f
             MicState.feedback.value = 0
+            MicState.appDelayMs.value = 0
         }
     }
 }

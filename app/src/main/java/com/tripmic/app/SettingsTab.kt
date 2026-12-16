@@ -60,6 +60,13 @@ fun SettingsTab(requestPerms: () -> Unit) {
             SliderRow(T("Restore delay", "திரும்பும் தாமதம்"), cfg.hangMs, 0..3000, " ms") { v -> up { it.copy(hangMs = v) } }
             SwitchRow(T("Chime before announcements", "அறிவிப்புக்கு முன் மணி ஒலி"), cfg.chime) { v -> up { it.copy(chime = v) } }
         }
+        Section(T("Voice", "குரல்"),
+            T("Loudness keeps your voice steady and as strong as the song. Higher loudness can cause echo on a speaker: hold the phone close to your mouth and away from the speaker.",
+                "ஒலி அளவு உங்கள் குரலை பாடலைப் போல உறுதியாக வைக்கும். அதிக ஒலி ஸ்பீக்கரில் எதிரொலி தரலாம்: போனை வாய்க்கு அருகிலும் ஸ்பீக்கரிலிருந்து தொலைவிலும் வைக்கவும்.")) {
+            Choice(cfg.loudness, listOf(0 to T("Off", "இல்லை"), 1 to T("Medium", "நடுத்தரம்"), 2 to T("High", "அதிகம்"), 3 to T("Max", "மிக அதிகம்"))) { v -> up { it.copy(loudness = v) } }
+            SliderRow(T("Mic volume", "மைக் ஒலியளவு"), cfg.micGainPct, 20..1000, "%") { v -> up { it.copy(micGainPct = v) } }
+            SwitchRow(T("Clear voice (speech boost)", "தெளிவான குரல்"), cfg.clarity) { v -> up { it.copy(clarity = v) } }
+        }
         Section(T("Microphone", "மைக்"),
             T("Phone mic keeps music in high quality. A Bluetooth headset mic switches Android to call mode: thinner sound and more delay.",
                 "போன் மைக் இசையின் தரத்தைக் காக்கும். புளூடூத் ஹெட்செட் மைக் அழைப்பு முறைக்கு மாற்றும்: ஒலி மெலிந்து தாமதம் கூடும்.")) {

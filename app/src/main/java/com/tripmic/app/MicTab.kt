@@ -73,6 +73,8 @@ fun MicTab() {
     val msg by MicState.message.collectAsState()
     val muted by MicState.muted.collectAsState()
     val outName = remember(live) { AudioRoute.outputInfo(ctx).second }
+    val delayMs by MicState.appDelayMs.collectAsState()
+    val wired = outName == tr("Wired headphones", "வயர் ஹெட்போன்") || outName == tr("Phone speaker", "போன் ஸ்பீக்கர்")
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -94,10 +96,18 @@ fun MicTab() {
         TalkButton(cfg.trigger, live)
         LinearProgressIndicator(progress = { level }, modifier = Modifier.fillMaxWidth().height(10.dp))
         Text(T("Output", "வெளியீடு") + ": " + outName)
+        if (live && delayMs > 0) Text(T("App delay", "செயலி தாமதம்") + " ≈ $delayMs ms", style = MaterialTheme.typography.bodySmall)
+        if (!wired) Text(
+            T("Bluetooth adds about 150-300 ms by itself. For no delay at all, use a wired connection.",
+                "புளூடூத் தானாகவே சுமார் 150-300 ms தாமதம் சேர்க்கும். தாமதமே இல்லாமல் இருக்க வயர் இணைப்பைப் பயன்படுத்தவும்."),
+            style = MaterialTheme.typography.bodySmall,
+        )
         if (live && notches > 0) Text("🛡 " + T("Feedback guard active", "ஃபீட்பேக் பாதுகாப்பு செயலில்") + " ($notches)")
         msg?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        Text(T("Voice loudness", "குரல் ஒலி அளவு"))
+        Choice(cfg.loudness, listOf(0 to T("Off", "இல்லை"), 1 to T("Medium", "நடுத்தரம்"), 2 to T("High", "அதிகம்"), 3 to T("Max", "மிக அதிகம்"))) { v -> ConfigRepo.update { it.copy(loudness = v) } }
         SwitchRow(T("Mute my mic", "என் மைக்கை மியூட் செய்"), muted) { MicState.muted.value = it }
-        SliderRow(T("Mic volume", "மைக் ஒலியளவு"), cfg.micGainPct, 20..300, "%") { v -> ConfigRepo.update { it.copy(micGainPct = v) } }
+        SliderRow(T("Mic volume", "மைக் ஒலியளவு"), cfg.micGainPct, 20..1000, "%") { v -> ConfigRepo.update { it.copy(micGainPct = v) } }
         if (cfg.advanced) SliderRow(T("Reverb", "எதிரொலி விளைவு"), cfg.reverbPct, 0..100, "%") { v -> ConfigRepo.update { it.copy(reverbPct = v) } }
         Button(
             onClick = { MicService.send(ctx, MicService.ACTION_PANIC) },

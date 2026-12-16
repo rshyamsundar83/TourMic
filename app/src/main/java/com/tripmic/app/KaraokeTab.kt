@@ -318,7 +318,9 @@ fun KaraokeTab() {
                     Fx.NONE to T("Normal", "சாதாரண"), Fx.ECHO to T("Echo", "எதிரொலி"), Fx.ROBOT to T("Robot", "ரோபோ"),
                     Fx.CHILD to T("Child", "குழந்தை குரல்"), Fx.LOW to T("Deep", "ஆழ்ந்த குரல்"), Fx.HARMONY to T("Harmony", "இசைவு குரல்"),
                 )) { f -> ConfigRepo.update { it.copy(fx = f) } }
-                SliderRow(T("Mic volume", "மைக் ஒலியளவு"), cfg.micGainPct, 20..300, "%") { v -> ConfigRepo.update { it.copy(micGainPct = v) } }
+                Text(T("Voice loudness", "குரல் ஒலி அளவு"))
+                Choice(cfg.loudness, listOf(0 to T("Off", "இல்லை"), 1 to T("Medium", "நடுத்தரம்"), 2 to T("High", "அதிகம்"), 3 to T("Max", "மிக அதிகம்"))) { v -> ConfigRepo.update { it.copy(loudness = v) } }
+                SliderRow(T("Mic volume", "மைக் ஒலியளவு"), cfg.micGainPct, 20..1000, "%") { v -> ConfigRepo.update { it.copy(micGainPct = v) } }
                 SliderRow(T("Reverb", "எதிரொலி விளைவு"), cfg.reverbPct, 0..100, "%") { v -> ConfigRepo.update { it.copy(reverbPct = v) } }
             }
         }

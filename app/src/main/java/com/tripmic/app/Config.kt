@@ -49,11 +49,11 @@ data class Config(
     val latency: Latency = Latency.LOWEST,
     val guard: Guard = Guard.AUTO,
     val systemAec: Boolean = false,
-    val noiseSuppress: Boolean = true,
+    val noiseSuppress: Boolean = false,
     val gateOn: Boolean = true,
     val gateDb: Int = -50,
     val highPassHz: Int = 100,
-    val micGainPct: Int = 100,
+    val micGainPct: Int = 200,
     val reverbPct: Int = 0,
     val fx: Fx = Fx.NONE,
     val hangMs: Int = 500,
@@ -65,11 +65,13 @@ data class Config(
     val quietFrom: Int = 22,
     val quietTo: Int = 6,
     val quietCapPct: Int = 40,
-    val limitPct: Int = 90,
+    val limitPct: Int = 100,
     val batterySaver: Boolean = true,
     val fontSp: Int = 26,
     val secPerLine: Int = 4,
     val autoFetch: Boolean = true,
+    val loudness: Int = 2,             // 0 off, 1 medium, 2 high, 3 max (automatic voice leveler)
+    val clarity: Boolean = true,       // voice EQ: presence boost, less boxiness
     val playerPkg: String = "",   // "" = auto (AIMP first)
     val phrases: List<Phrase> = DEFAULT_PHRASES,
     val names: List<String> = emptyList(),
@@ -93,6 +95,7 @@ object MicState {
     val feedback = MutableStateFlow(0)
     val message = MutableStateFlow<String?>(null)
     val reminders = MutableStateFlow<List<Reminder>>(emptyList())
+    val appDelayMs = MutableStateFlow(0)
 }
 
 fun tr(en: String, ta: String): String = if (ConfigRepo.config.value.lang == Lang.TA) ta else en
@@ -128,9 +131,9 @@ object ConfigRepo {
     fun applyMode(m: Mode) = update { c ->
         when (m) {
             Mode.ANNOUNCE -> c.copy(mode = m, trigger = Trigger.HOLD, duck = DuckMode.DUCK, reverbPct = 0, fx = Fx.NONE,
-                gateOn = true, noiseSuppress = true, hangMs = 500)
+                gateOn = true, noiseSuppress = false, hangMs = 500)
             Mode.BUS -> c.copy(mode = m, trigger = Trigger.TOGGLE, duck = DuckMode.DUCK, reverbPct = 0, fx = Fx.NONE,
-                gateOn = true, noiseSuppress = true, guard = Guard.STRONG, hangMs = 900)
+                gateOn = true, noiseSuppress = false, guard = Guard.STRONG, hangMs = 900)
             Mode.KARAOKE -> c.copy(mode = m, trigger = Trigger.TOGGLE, duck = DuckMode.NONE, reverbPct = 25,
                 gateOn = false, noiseSuppress = false, latency = Latency.LOWEST)
         }
@@ -160,7 +163,7 @@ object ConfigRepo {
 
     private fun load(): Config {
         val d = Config(); val p = prefs
-        return Config(
+        val loaded = Config(
             lang = p.enumOf("lang", d.lang), advanced = p.getBoolean("advanced", d.advanced),
             setupDone = p.getBoolean("setupDone", d.setupDone), mode = p.enumOf("mode", d.mode),
             trigger = p.enumOf("trigger", d.trigger), autoStopSec = p.getInt("autoStopSec", d.autoStopSec),
@@ -176,10 +179,18 @@ object ConfigRepo {
             quietTo = p.getInt("quietTo", d.quietTo), quietCapPct = p.getInt("quietCapPct", d.quietCapPct),
             limitPct = p.getInt("limitPct", d.limitPct), batterySaver = p.getBoolean("batterySaver", d.batterySaver),
             fontSp = p.getInt("fontSp", d.fontSp), secPerLine = p.getInt("secPerLine", d.secPerLine),
-            autoFetch = p.getBoolean("autoFetch", d.autoFetch), playerPkg = p.getString("playerPkg", d.playerPkg) ?: d.playerPkg,
+            autoFetch = p.getBoolean("autoFetch", d.autoFetch), loudness = p.getInt("loudness", d.loudness), clarity = p.getBoolean("clarity", d.clarity), playerPkg = p.getString("playerPkg", d.playerPkg) ?: d.playerPkg,
             phrases = p.phraseList("phrases", d.phrases), names = p.strList("names", d.names),
             favs = p.strList("favs", d.favs), recents = p.strList("recents", d.recents),
         )
+        // v2: louder, lower-delay defaults for existing installs
+        if (p.getInt("ver", 1) < 2) {
+            val m = loaded.copy(micGainPct = 200, noiseSuppress = false, limitPct = 100, loudness = 2, clarity = true)
+            save(m)
+            prefs.edit().putInt("ver", 2).apply()
+            return m
+        }
+        return loaded
     }
 
     private fun save(c: Config) {
@@ -196,7 +207,7 @@ object ConfigRepo {
             .putBoolean("quietOn", c.quietOn).putInt("quietFrom", c.quietFrom).putInt("quietTo", c.quietTo)
             .putInt("quietCapPct", c.quietCapPct).putInt("limitPct", c.limitPct).putBoolean("batterySaver", c.batterySaver)
             .putInt("fontSp", c.fontSp).putInt("secPerLine", c.secPerLine)
-            .putBoolean("autoFetch", c.autoFetch).putString("playerPkg", c.playerPkg)
+            .putInt("loudness", c.loudness).putBoolean("clarity", c.clarity).putBoolean("autoFetch", c.autoFetch).putString("playerPkg", c.playerPkg)
             .putString("phrases", ph.toString())
             .putString("names", JSONArray(c.names).toString())
             .putString("favs", JSONArray(c.favs).toString())

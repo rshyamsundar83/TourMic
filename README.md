@@ -28,6 +28,14 @@ battery saver, backup and restore.
 **Setup wizard** on first run (language, permissions, lyrics access, offline voices, AIMP, mic test).
 **Widget** and **Quick Settings tile** (tap on/off, red while live) and a notification with *Stop mic* / *Silence all*.
 
+## Loudness and delay (v1.0.1)
+
+* Automatic voice leveler (Settings -> Voice -> loudness Off / Medium / High / Max) brings your voice up to song level; background noise is not boosted.
+* Clear-voice EQ, soft limiter (no harsh clipping), mic volume up to 1000 %.
+* Capture uses the Android *voice performance* source (made for live karaoke) at the phone's native sample rate; buffers shrink to the minimum
+  and grow automatically only if the phone starts to crackle. The Mic tab shows the app's own delay in ms.
+* Bluetooth itself adds about 150-300 ms. Only a wired connection (3.5 mm, USB-C) or a low-latency Bluetooth codec can remove it.
+
 ## How the feedback guard works
 
 1. Detects the output: headphones -> Light, speaker -> Strong (Auto).

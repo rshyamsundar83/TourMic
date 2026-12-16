@@ -226,18 +226,35 @@ class FeedbackGuard(private val sr: Int) {
     }
 }
 
-/** Whole voice path: gain -> low-cut -> gate -> feedback guard -> effect -> reverb -> limiter. */
+/**
+ * Whole voice path: gain -> low-cut -> gate -> clarity EQ -> automatic leveler (AGC) ->
+ * feedback guard -> effect -> reverb -> soft limiter.
+ */
 class VoiceChain(private val sr: Int) {
     private val hp = Biquad(); private var hpHz = -1
+    private val presence = Biquad().also { it.peaking(sr, 3000.0, 0.9, 4.0) }
+    private val box = Biquad().also { it.peaking(sr, 280.0, 1.0, -2.5) }
     private val guard = FeedbackGuard(sr)
     private val reverb = Reverb(); private val echo = Echo(sr); private val shifter = PitchShifter()
     private var env = 0f; private var gate = 1f; private var hold = 0; private var ph = 0.0
+    private var tmp = FloatArray(1024)
+    private var pw = 0f
+    private var agc = 1f
     var lastInRms = 0f
     val notches: Int get() = guard.activeNotches
 
     fun setGuard(g: Guard) { guard.level = g }
 
+    /** Transparent below 0.7, smoothly squeezes peaks towards 1.0 (no harsh clipping). */
+    private fun limit(x: Float): Float {
+        val a = abs(x)
+        if (a < 0.7f) return x
+        val y = 0.7f + 0.3f * tanh((a - 0.7f) / 0.3f)
+        return if (x < 0f) -y else y
+    }
+
     fun process(inp: ShortArray, n: Int, out: ShortArray, c: Config, outGain: Float, lowBatt: Boolean) {
+        if (tmp.size < n) tmp = FloatArray(n)
         if (hpHz != c.highPassHz) { hpHz = c.highPassHz; hp.highpass(sr, hpHz.toDouble()) }
         val gain = c.micGainPct / 100f
         val thr = 10.0.pow(c.gateDb / 20.0).toFloat()
@@ -245,6 +262,8 @@ class VoiceChain(private val sr: Int) {
         val fx = if (lowBatt) Fx.NONE else c.fx
         val holdMax = sr / 4
         var si = 0f
+        var sg = 0f
+        // pass 1: input gain, low-cut, gate, clarity EQ
         for (i in 0 until n) {
             var x = inp[i] / 32768f
             si += x * x
@@ -257,6 +276,33 @@ class VoiceChain(private val sr: Int) {
                 gate += (target - gate) * (if (target > gate) 0.05f else 0.002f)
                 x *= gate
             }
+            if (c.clarity) x = box.process(presence.process(x))
+            tmp[i] = x
+            sg += x * x
+        }
+        lastInRms = sqrt(si / n)
+
+        // automatic leveler: brings your voice up to a steady, song-like loudness
+        val g0 = agc
+        if (c.loudness > 0) {
+            val blockPow = sg / n
+            val up = (n / (0.01f * sr)).coerceAtMost(1f)
+            val down = (n / (0.15f * sr)).coerceAtMost(1f)
+            pw += (blockPow - pw) * (if (blockPow > pw) up else down)
+            val rms = sqrt(pw)
+            val target = when (c.loudness) { 1 -> 0.10f; 2 -> 0.18f; else -> 0.28f }
+            val maxG = when (c.loudness) { 1 -> 8f; 2 -> 20f; else -> 40f }
+            if (rms > 0.006f) {   // below this it is background noise: hold the gain, do not boost it
+                val want = (target / rms).coerceIn(0.6f, maxG)
+                agc += (want - agc) * (if (want < agc) 0.5f else 0.03f)
+            }
+        } else agc = 1f
+        val g1 = agc
+
+        // pass 2: leveler gain, feedback guard, effects, reverb, limiter
+        var so = 0f
+        for (i in 0 until n) {
+            var x = tmp[i] * (g0 + (g1 - g0) * (i + 1) / n)
             x = guard.process(x)
             x = when (fx) {
                 Fx.NONE -> x
@@ -267,9 +313,9 @@ class VoiceChain(private val sr: Int) {
                 Fx.HARMONY -> x * 0.8f + shifter.process(x, 1.26f) * 0.5f
             }
             if (wet > 0f) x += reverb.process(x) * wet * 1.5f
-            x = tanh(x) * outGain
+            x = limit(x) * outGain
+            so += x * x
             out[i] = (x * 32767f).toInt().coerceIn(-32768, 32767).toShort()
         }
-        lastInRms = sqrt(si / n)
     }
 }
