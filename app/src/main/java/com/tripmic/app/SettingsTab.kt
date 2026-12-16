@@ -106,6 +106,9 @@ fun SettingsTab(requestPerms: () -> Unit) {
             }
         }
 
+        Section(T("Lyrics", "பாடல் வரிகள்"), T("Needs internet. Found lyrics are saved on the phone, so next time they load offline.", "இணையம் தேவை. கிடைத்த வரிகள் போனில் சேமிக்கப்படும்; அடுத்த முறை இணையமின்றி வரும்.")) {
+            SwitchRow(T("Find lyrics automatically when a song starts", "பாடல் தொடங்கும்போது வரிகளைத் தானாகத் தேடு"), cfg.autoFetch) { v -> up { it.copy(autoFetch = v) } }
+        }
         Section(T("Backup", "காப்புப்பிரதி"), T("Saves settings and phrases to one file. Lyrics are stored separately on the phone.", "அமைப்புகளும் சொற்றொடர்களும் ஒரே கோப்பில் சேமிக்கப்படும். வரிகள் போனில் தனியாக இருக்கும்.")) {
             Button(onClick = { exporter.launch("tripmic-backup.json") }) { Text(T("Save backup", "காப்புப்பிரதி சேமி")) }
             OutlinedButton(onClick = { importer.launch(arrayOf("*/*")) }) { Text(T("Restore backup", "மீட்டெடு")) }

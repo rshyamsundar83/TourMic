@@ -15,6 +15,7 @@ Speech is offline when the phone has the voice data installed; Tamil and English
 
 **Karaoke tab** - AIMP (or any player) is read through Android media sessions: title, position, play/pause/next/previous.
 Lyrics follow the song: `.lrc` or plain text, Tamil or English, paste / import / fetch online (LRCLIB) / tap-to-sync,
+automatic lyric lookup when a song starts (YouTube-style titles are cleaned first; results are saved for offline use), a player picker (Auto / AIMP / YouTube / YouTube Music / VLC ...),
 duet colours (`A:` `B:` `AB:` prefixes), countdown, font size, +-0.5 s offset, favourites, recent songs, search saved lyrics,
 singer queue ("call next singer"), voice effects (echo, robot, child, deep, harmony), reverb, voice recording with share,
 and a just-for-fun score with applause when a song ends.

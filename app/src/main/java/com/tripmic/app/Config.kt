@@ -69,6 +69,8 @@ data class Config(
     val batterySaver: Boolean = true,
     val fontSp: Int = 26,
     val secPerLine: Int = 4,
+    val autoFetch: Boolean = true,
+    val playerPkg: String = "",   // "" = auto (AIMP first)
     val phrases: List<Phrase> = DEFAULT_PHRASES,
     val names: List<String> = emptyList(),
     val favs: List<String> = emptyList(),
@@ -174,6 +176,7 @@ object ConfigRepo {
             quietTo = p.getInt("quietTo", d.quietTo), quietCapPct = p.getInt("quietCapPct", d.quietCapPct),
             limitPct = p.getInt("limitPct", d.limitPct), batterySaver = p.getBoolean("batterySaver", d.batterySaver),
             fontSp = p.getInt("fontSp", d.fontSp), secPerLine = p.getInt("secPerLine", d.secPerLine),
+            autoFetch = p.getBoolean("autoFetch", d.autoFetch), playerPkg = p.getString("playerPkg", d.playerPkg) ?: d.playerPkg,
             phrases = p.phraseList("phrases", d.phrases), names = p.strList("names", d.names),
             favs = p.strList("favs", d.favs), recents = p.strList("recents", d.recents),
         )
@@ -193,6 +196,7 @@ object ConfigRepo {
             .putBoolean("quietOn", c.quietOn).putInt("quietFrom", c.quietFrom).putInt("quietTo", c.quietTo)
             .putInt("quietCapPct", c.quietCapPct).putInt("limitPct", c.limitPct).putBoolean("batterySaver", c.batterySaver)
             .putInt("fontSp", c.fontSp).putInt("secPerLine", c.secPerLine)
+            .putBoolean("autoFetch", c.autoFetch).putString("playerPkg", c.playerPkg)
             .putString("phrases", ph.toString())
             .putString("names", JSONArray(c.names).toString())
             .putString("favs", JSONArray(c.favs).toString())

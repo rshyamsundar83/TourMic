@@ -1,6 +1,7 @@
 package com.tripmic.app
 
 import android.content.Context
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
@@ -80,4 +81,63 @@ object LyricsStore {
             str(j, "syncedLyrics").ifBlank { str(j, "plainLyrics") }.ifBlank { null }
         }
     } catch (e: Exception) { null }
+}
+
+/** Turns YouTube-style titles ("Song (Official Video) | Movie") into searchable ones. */
+object TitleClean {
+    private val brackets = Regex("[(\\[{\u3010\u300C\u300E].*?[)\\]}\u3011\u300D\u300F]")
+    private val junk = Regex("(?i)\\b(official|lyrical|lyrics|lyric|video song|video|audio|full song|full|hd|4k|1080p|hq|music video|mv)\\b")
+    private val spaces = Regex("\\s+")
+    private val topic = Regex("(?i)\\s*-\\s*topic$")
+    private val vevo = Regex("(?i)vevo$")
+
+    fun tidy(s: String): String =
+        spaces.replace(junk.replace(brackets.replace(s, " "), " "), " ").trim(' ', '-', '|', ':', '.', ',')
+
+    /** (title, artist) guesses, best first. */
+    fun candidates(rawTitle: String, rawArtist: String): List<Pair<String, String>> {
+        val artist = tidy(vevo.replace(topic.replace(rawArtist, ""), ""))
+        val t = tidy(rawTitle.substringBefore("|"))
+        val out = LinkedHashSet<Pair<String, String>>()
+        if (" - " in t) {
+            val p = t.split(" - ", limit = 2).map { it.trim() }
+            out.add(p[1] to p[0]); out.add(p[0] to p[1]); out.add(p[1] to artist); out.add(p[0] to artist)
+        }
+        out.add(t to artist)
+        return out.filter { it.first.isNotBlank() }
+    }
+}
+
+/** Online lyric lookup (needs internet): exact match first, then a looser search. */
+object LyricsFinder {
+    private fun s(j: JSONObject, k: String) = if (j.isNull(k)) "" else j.optString(k, "")
+
+    private fun http(url: String): String? = try {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.connectTimeout = 6000; c.readTimeout = 8000
+        c.setRequestProperty("User-Agent", "TripMic/1.0")
+        if (c.responseCode == 200) c.inputStream.bufferedReader().readText() else null
+    } catch (e: Exception) { null }
+
+    private fun search(q: String): String? {
+        val body = http("https://lrclib.net/api/search?q=" + URLEncoder.encode(q, "UTF-8")) ?: return null
+        return try {
+            val a = JSONArray(body)
+            var plain: String? = null
+            for (i in 0 until a.length()) {
+                val o = a.getJSONObject(i)
+                val sy = s(o, "syncedLyrics")
+                if (sy.isNotBlank()) return sy
+                if (plain == null) { val p = s(o, "plainLyrics"); if (p.isNotBlank()) plain = p }
+            }
+            plain
+        } catch (e: Exception) { null }
+    }
+
+    fun find(title: String, artist: String): String? {
+        val c = TitleClean.candidates(title, artist)
+        for ((t, a) in c) if (a.isNotBlank()) { val r = LyricsStore.fetch(t, a); if (r != null) return r }
+        for ((t, a) in c) { val r = search("$t $a".trim()); if (r != null) return r }
+        return null
+    }
 }

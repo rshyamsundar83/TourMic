@@ -115,11 +115,15 @@ fun KaraokeTab() {
     var dialog by remember { mutableStateOf("") }
     var score by remember { mutableIntStateOf(0) }
     var listenerOk by remember { mutableStateOf(PlayerBridge.enabled(ctx)) }
+    var players by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var fetching by remember { mutableStateOf(false) }
+    val tried = remember { mutableSetOf<String>() }
 
     LaunchedEffect(Unit) { if (ConfigRepo.config.value.mode != Mode.KARAOKE) ConfigRepo.applyMode(Mode.KARAOKE) }
     LaunchedEffect(Unit) {
         while (true) { info = PlayerBridge.info(ctx); listenerOk = PlayerBridge.enabled(ctx); delay(250) }
     }
+    LaunchedEffect(Unit) { while (true) { players = PlayerBridge.activePlayers(ctx); delay(2000) } }
 
     val playerTitle = info?.title.orEmpty()
     val title = pinned ?: playerTitle
@@ -135,7 +139,20 @@ fun KaraokeTab() {
         KSession.micUsed = false
         if (playerTitle.isNotBlank()) ConfigRepo.update { c -> c.copy(recents = (listOf(playerTitle) + c.recents.filter { it != playerTitle }).take(30)) }
     }
-    LaunchedEffect(title) { text = if (title.isBlank()) "" else LyricsStore.load(ctx, title) ?: ""; offset = 0 }
+    LaunchedEffect(title) {
+        text = if (title.isBlank()) "" else LyricsStore.load(ctx, title) ?: ""
+        offset = 0
+        val isAd = title.contains("advert", ignoreCase = true)
+        if (text.isEmpty() && title.isNotBlank() && !isAd && pinned == null &&
+            ConfigRepo.config.value.autoFetch && tried.add(title)
+        ) {
+            fetching = true
+            val a = info?.artist.orEmpty()
+            val r = withContext(Dispatchers.IO) { LyricsFinder.find(title, a) }
+            fetching = false
+            if (r != null && title == (pinned ?: info?.title.orEmpty())) { LyricsStore.save(ctx, title, r); text = r }
+        }
+    }
 
     val lines = remember(text) { Lrc.parse(text) }
     LaunchedEffect(lines) { KSession.hits = BooleanArray(lines.size) }
@@ -233,6 +250,10 @@ fun KaraokeTab() {
                     OutlinedButton(onClick = { PlayerBridge.next(ctx) }) { Text("⏭") }
                     OutlinedButton(onClick = { PlayerBridge.launchAimp(ctx) }) { Text("AIMP") }
                 }
+                Text(T("Follow this player:", "இந்த பிளேயரைப் பின்தொடர்:"), style = MaterialTheme.typography.bodySmall)
+                val opts = listOf("" to T("Auto", "தானாக")) + players +
+                    (if (cfg.playerPkg.isNotEmpty() && players.none { it.first == cfg.playerPkg }) listOf(cfg.playerPkg to cfg.playerPkg) else emptyList())
+                Choice(cfg.playerPkg, opts) { p -> ConfigRepo.update { it.copy(playerPkg = p) } }
                 if (!listenerOk) {
                     Text(T("Allow notification access so lyrics can follow the song.", "பாடலுடன் வரிகள் நகர அறிவிப்பு அணுகலை அனுமதிக்கவும்."), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                     Button(onClick = { ctx.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }) { Text(T("Allow", "அனுமதி")) }
@@ -245,7 +266,7 @@ fun KaraokeTab() {
         LaunchedEffect(idx) { if (idx >= 0) ls.animateScrollToItem((idx - 1).coerceAtLeast(0)) }
         Box(Modifier.fillMaxWidth().height(300.dp).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.surfaceVariant)) {
             if (lines.isEmpty()) {
-                Text(T("No lyrics yet. Paste, import, or fetch them below.", "இன்னும் வரிகள் இல்லை. கீழே ஒட்டவும், இறக்குமதி செய்யவும் அல்லது பெறவும்."),
+                Text(if (fetching) T("Searching for lyrics...", "வரிகளைத் தேடுகிறது...") else T("No lyrics yet. Paste, import, or fetch them below.", "இன்னும் வரிகள் இல்லை. கீழே ஒட்டவும், இறக்குமதி செய்யவும் அல்லது பெறவும்."),
                     Modifier.align(Alignment.Center).padding(16.dp), textAlign = TextAlign.Center)
             } else {
                 LazyColumn(state = ls, contentPadding = PaddingValues(16.dp)) {
@@ -268,7 +289,7 @@ fun KaraokeTab() {
                 toast(ctx, tr("Searching online...", "இணையத்தில் தேடுகிறது..."))
                 val a = info?.artist.orEmpty()
                 scope.launch {
-                    val r = withContext(Dispatchers.IO) { LyricsStore.fetch(title, a) }
+                    val r = withContext(Dispatchers.IO) { LyricsFinder.find(title, a) }
                     if (r != null) { LyricsStore.save(ctx, title, r); text = r } else toast(ctx, tr("Not found (needs internet)", "கிடைக்கவில்லை (இணையம் தேவை)"))
                 }
             }) { Text("🌐 " + T("Fetch online", "இணையத்தில் பெறு")) }

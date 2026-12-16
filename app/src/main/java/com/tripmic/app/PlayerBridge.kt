@@ -35,11 +35,25 @@ object PlayerBridge {
     /** AIMP first (if playing), then anything playing, then AIMP, then any session. */
     private fun pick(ctx: Context): MediaController? {
         val l = controllers(ctx)
+        val want = ConfigRepo.config.value.playerPkg
+        if (want.isNotEmpty()) return l.firstOrNull { it.packageName == want }
         return l.firstOrNull { it.packageName == AIMP && isPlaying(it) }
             ?: l.firstOrNull { isPlaying(it) }
             ?: l.firstOrNull { it.packageName == AIMP }
             ?: l.firstOrNull()
     }
+
+    private val names = mapOf(
+        AIMP to "AIMP", "com.google.android.youtube" to "YouTube",
+        "com.google.android.apps.youtube.music" to "YouTube Music", "org.videolan.vlc" to "VLC",
+    )
+
+    /** Players that currently have a media session: (package, label). */
+    fun activePlayers(ctx: Context): List<Pair<String, String>> = controllers(ctx).map { c ->
+        c.packageName to (names[c.packageName] ?: runCatching {
+            ctx.packageManager.getApplicationLabel(ctx.packageManager.getApplicationInfo(c.packageName, 0)).toString()
+        }.getOrDefault(c.packageName))
+    }.distinctBy { it.first }
 
     fun info(ctx: Context): Info? {
         val c = pick(ctx) ?: return null
