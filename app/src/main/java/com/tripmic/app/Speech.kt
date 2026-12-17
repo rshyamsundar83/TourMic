@@ -2,9 +2,11 @@ package com.tripmic.app
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioTrack
 import android.os.Handler
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import java.io.File
 import java.util.Locale
 
 object Script {
@@ -29,7 +31,7 @@ object Script {
     }
 }
 
-/** Offline-capable text-to-speech with automatic Tamil/English switching, repeat and gap. */
+/** Offline-capable text-to-speech: Tamil/English switching, repeat, gap, and a loudness boost. */
 class Speaker(
     private val ctx: Context,
     private val handler: Handler,
@@ -44,8 +46,11 @@ class Speaker(
     private var cur: Job? = null
     private var idx = 0
     private var running = false
-    private var gen = 0
+    @Volatile private var gen = 0
     private var curId = ""
+    private var curFile: File? = null
+    private var viaFile = true
+    @Volatile private var playing: AudioTrack? = null
     private val gapRunnable = Runnable { cur?.let { speakSeg(it) } }
 
     /** repeat: number of times; 0 = until stopped. */
@@ -60,11 +65,14 @@ class Speaker(
         handler.removeCallbacks(gapRunnable)
         jobs.clear(); cur = null; running = false; gen++
         tts?.stop()
+        runCatching { playing?.stop() }
         onBusy(false)
     }
 
     fun shutdown() {
         handler.removeCallbacks(gapRunnable)
+        gen++
+        runCatching { playing?.stop() }
         tts?.stop(); tts?.shutdown(); tts = null; ready = false
     }
 
@@ -80,7 +88,7 @@ class Speaker(
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                     tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                         override fun onStart(id: String?) {}
-                        override fun onDone(id: String?) { handler.post { segDone(id) } }
+                        override fun onDone(id: String?) { handler.post { synthDone(id) } }
                         @Deprecated("Deprecated in Java")
                         override fun onError(id: String?) { handler.post { segDone(id) } }
                     })
@@ -111,8 +119,30 @@ class Speaker(
             else t.setLanguage(Locale.ENGLISH)
         }
         t.setSpeechRate(j.rate)
-        curId = "u${++gen}"
-        t.speak(text, TextToSpeech.QUEUE_FLUSH, null, curId)
+        val my = ++gen
+        curId = "u$my"
+        // render to a file first so we can make it loud and even, then play it ourselves
+        val f = File(ctx.cacheDir, "tts_$my.wav")
+        curFile = f
+        viaFile = t.synthesizeToFile(text, null, f, curId) == TextToSpeech.SUCCESS
+        if (!viaFile) t.speak(text, TextToSpeech.QUEUE_FLUSH, null, curId)
+    }
+
+    private fun synthDone(id: String?) {
+        if (id != curId) return
+        if (!viaFile) { segDone(id); return }
+        val f = curFile ?: run { segDone(id); return }
+        val my = gen
+        Thread {
+            val pcm = Wav.read(f)
+            val target = when (ConfigRepo.config.value.ttsLoud) { 0 -> 0.12f; 1 -> 0.2f; else -> 0.3f }
+            if (pcm != null) {
+                val pref = if (ConfigRepo.config.value.keepBt) AudioRoute.bluetoothOutWhenWired(ctx) else null
+                Wav.boostAndPlay(pcm, target, { gen != my }, { playing = it }, pref)
+            }
+            f.delete()
+            handler.post { segDone(id) }
+        }.start()
     }
 
     private fun segDone(id: String?) {

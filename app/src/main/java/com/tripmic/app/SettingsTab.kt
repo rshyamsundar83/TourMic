@@ -66,6 +66,11 @@ fun SettingsTab(requestPerms: () -> Unit) {
             Choice(cfg.loudness, listOf(0 to T("Off", "இல்லை"), 1 to T("Medium", "நடுத்தரம்"), 2 to T("High", "அதிகம்"), 3 to T("Max", "மிக அதிகம்"))) { v -> up { it.copy(loudness = v) } }
             SliderRow(T("Mic volume", "மைக் ஒலியளவு"), cfg.micGainPct, 20..1000, "%") { v -> up { it.copy(micGainPct = v) } }
             SwitchRow(T("Clear voice (speech boost)", "தெளிவான குரல்"), cfg.clarity) { v -> up { it.copy(clarity = v) } }
+            Text(T("Background noise reduction (adds about 11 ms)", "பின்னணி இரைச்சல் குறைப்பு (சுமார் 11 ms தாமதம்)"))
+            Choice(cfg.noiseRed, listOf(0 to T("Off", "இல்லை"), 1 to T("Medium", "நடுத்தரம்"), 2 to T("Strong", "வலிமை"))) { v -> up { it.copy(noiseRed = v) } }
+            SliderRow(T("Anti-howl shift (used with speakers)", "ஃபீட்பேக் தடுப்பு மாற்றம் (ஸ்பீக்கருடன்)"), cfg.antiHowlHz, 0..8, " Hz") { v -> up { it.copy(antiHowlHz = v) } }
+            Text(T("Announcement loudness", "அறிவிப்பு ஒலி அளவு"))
+            Choice(cfg.ttsLoud, listOf(0 to T("Normal", "சாதாரண"), 1 to T("Loud", "அதிகம்"), 2 to T("Max", "மிக அதிகம்"))) { v -> up { it.copy(ttsLoud = v) } }
         }
         Section(T("Microphone", "மைக்"),
             T("Phone mic keeps music in high quality. A Bluetooth headset mic switches Android to call mode: thinner sound and more delay.",
@@ -75,6 +80,7 @@ fun SettingsTab(requestPerms: () -> Unit) {
                 MicSource.HEADSET to T("Wired / USB headset", "வயர் / USB ஹெட்செட்"),
                 MicSource.BLUETOOTH to T("Bluetooth headset", "புளூடூத் ஹெட்செட்"),
             )) { v -> up { it.copy(micSource = v) } }
+            SwitchRow(T("Keep sound on the Bluetooth speaker when a wired mic is plugged in", "வயர் மைக் இணைத்தாலும் ஒலியை புளூடூத் ஸ்பீக்கரிலேயே வை"), cfg.keepBt) { v -> up { it.copy(keepBt = v) } }
         }
         Section(T("Announcements (speech)", "அறிவிப்புகள் (பேச்சு)"),
             T("Tamil and English are chosen automatically for each part of the text. Install offline voices in Setup.",

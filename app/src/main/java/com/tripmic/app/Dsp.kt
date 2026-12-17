@@ -4,6 +4,8 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.log10
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -117,7 +119,7 @@ class PitchShifter {
  */
 class FeedbackGuard(private val sr: Int) {
     private val n = 2048
-    private val hop = 1024
+    private val hop = 512
     private val maxNotches = 8
     private val win = FloatArray(n) { (0.5 - 0.5 * cos(2.0 * PI * it / (n - 1))).toFloat() }
     private val cosT = DoubleArray(n / 2) { cos(-2.0 * PI * it / n) }
@@ -137,6 +139,7 @@ class FeedbackGuard(private val sr: Int) {
     private var runStart = 0f
     private var persist = 0
     var level: Guard = Guard.STRONG
+    var triggers = 0
 
     val activeNotches: Int get() = life.count { it > 0 }
 
@@ -154,7 +157,7 @@ class FeedbackGuard(private val sr: Int) {
         for (i in 0 until maxNotches) if (life[i] > 0) life[i]--
         for (i in 0 until n) { re[i] = ring[(pos + i) % n] * win[i]; im[i] = 0f }
         fft()
-        val lo = (200.0 * n / sr).toInt()
+        val lo = (100.0 * n / sr).toInt()
         val hi = (8000.0 * n / sr).toInt()
         var peak = lo
         var sum = 0f
@@ -172,9 +175,9 @@ class FeedbackGuard(private val sr: Int) {
         else { persist = if (tonal) 1 else 0; runStart = pm }
         lastPeak = if (tonal) peak else -10
         lastMag = pm
-        val need = if (strong) 4 else 10
-        val rise = if (strong) 1.4f else 2.0f
-        val loud = db > -10f && persist >= 3 && pm >= runStart * 1.2f
+        val need = if (strong) 3 else 6
+        val rise = if (strong) 1.3f else 1.7f
+        val loud = db > -10f && persist >= 2 && pm >= runStart * 1.2f
         if ((persist >= need && pm >= runStart * rise) || loud) {
             addNotch(peak); persist = 0; lastPeak = -10
         }
@@ -191,9 +194,10 @@ class FeedbackGuard(private val sr: Int) {
         if (fresh) slot = (0 until maxNotches).firstOrNull { life[it] == 0 } ?: (0 until maxNotches).minByOrNull { life[it] }!!
         gains[slot] = if (fresh) (if (level == Guard.STRONG) -16.0 else -10.0) else (gains[slot] - 4.0).coerceAtLeast(-30.0)
         freq[slot] = f
-        filters[slot].peaking(sr, f, 25.0, gains[slot])
+        filters[slot].peaking(sr, f, if (f < 400.0) 8.0 else 20.0, gains[slot])
         if (fresh) filters[slot].reset()
         life[slot] = 30 * sr / hop
+        triggers++
     }
 
     private fun fft() {
@@ -226,52 +230,183 @@ class FeedbackGuard(private val sr: Int) {
     }
 }
 
+class Fft(private val n: Int) {
+    private val cosT = DoubleArray(n / 2) { cos(-2.0 * PI * it / n) }
+    private val sinT = DoubleArray(n / 2) { sin(-2.0 * PI * it / n) }
+
+    fun forward(re: FloatArray, im: FloatArray) {
+        var j = 0
+        for (i in 1 until n) {
+            var bit = n shr 1
+            while ((j and bit) != 0) { j = j xor bit; bit = bit shr 1 }
+            j = j xor bit
+            if (i < j) {
+                val tr = re[i]; re[i] = re[j]; re[j] = tr
+                val ti = im[i]; im[i] = im[j]; im[j] = ti
+            }
+        }
+        var len = 2
+        while (len <= n) {
+            val half = len / 2; val step = n / len
+            var i = 0
+            while (i < n) {
+                for (k in 0 until half) {
+                    val wr = cosT[k * step]; val wi = sinT[k * step]
+                    val xr = re[i + k + half]; val xi = im[i + k + half]
+                    val vr = (xr * wr - xi * wi).toFloat(); val vi = (xr * wi + xi * wr).toFloat()
+                    re[i + k + half] = re[i + k] - vr; im[i + k + half] = im[i + k] - vi
+                    re[i + k] += vr; im[i + k] += vi
+                }
+                i += len
+            }
+            len = len shl 1
+        }
+    }
+}
+
 /**
- * Whole voice path: gain -> low-cut -> gate -> clarity EQ -> automatic leveler (AGC) ->
- * feedback guard -> effect -> reverb -> soft limiter.
+ * Background-noise remover (spectral subtraction with a slowly learned noise profile).
+ * Removes steady noise such as engine, fan, wind and hiss. Adds about 11 ms of delay.
+ * level: 0 off, 1 medium, 2 strong.
+ */
+class SpectralDenoiser(sr: Int) {
+    private val n = 512
+    private val hop = 256
+    private val bins = n / 2 + 1
+    private val fft = Fft(n)
+    private val win = FloatArray(n) { sin(PI * (it + 0.5) / n).toFloat() }
+    private val frame = FloatArray(n)
+    private val acc = FloatArray(n)
+    private val ready = FloatArray(hop)
+    private val re = FloatArray(n)
+    private val im = FloatArray(n)
+    private val noise = FloatArray(bins) { 1e-7f }
+    private val gPrev = FloatArray(bins) { 1f }
+    private val ps = FloatArray(bins)
+    private var count = 0
+    private var warm = 0
+    var level = 1
+
+    fun process(x: Float): Float {
+        if (level == 0) return x
+        val y = ready[count]
+        frame[hop + count] = x
+        if (++count == hop) {
+            run()
+            System.arraycopy(frame, hop, frame, 0, hop)
+            count = 0
+        }
+        return y
+    }
+
+    private fun run() {
+        for (i in 0 until n) { re[i] = frame[i] * win[i]; im[i] = 0f }
+        fft.forward(re, im)
+        val os = if (level >= 2) 2.5f else 1.5f
+        val floorG = if (level >= 2) 0.12f else 0.3f
+        for (k in 0 until bins) {
+            val p = re[k] * re[k] + im[k] * im[k]
+            val nz = noise[k]
+            noise[k] = when {
+                warm < 40 -> nz + (p - nz) * 0.15f          // first 0.2 s: learn the room
+                p < 4f * nz -> nz + (p - nz) * 0.02f        // noise-like bin: follow it
+                else -> nz + (p - nz) * 0.0005f             // speech-like bin: almost ignore
+            }
+            ps[k] = 0.6f * ps[k] + 0.4f * p
+            var g = if (ps[k] > 1e-12f) sqrt(max(floorG * floorG, 1f - os * noise[k] / ps[k])) else floorG
+            g = if (g > gPrev[k]) gPrev[k] + (g - gPrev[k]) * 0.85f else gPrev[k] + (g - gPrev[k]) * 0.35f
+            gPrev[k] = g
+            re[k] *= g; im[k] *= g
+            if (k in 1 until n / 2) { re[n - k] *= g; im[n - k] *= g }
+        }
+        warm++
+        for (i in 0 until n) im[i] = -im[i]
+        fft.forward(re, im)
+        for (i in 0 until n) acc[i] += re[i] / n * win[i]
+        System.arraycopy(acc, 0, ready, 0, hop)
+        System.arraycopy(acc, hop, acc, 0, hop)
+        java.util.Arrays.fill(acc, hop, n, 0f)
+    }
+}
+
+/** Tiny frequency shift (a few Hz): stops feedback from building up, barely audible on speech. */
+class FreqShifter(private val sr: Int) {
+    private val taps = 63
+    private val mid = 31
+    private val h = FloatArray(taps) { i ->
+        val k = i - mid
+        if (k % 2 == 0) 0f else (2.0 / (PI * k) * (0.54 + 0.46 * cos(PI * k / mid))).toFloat()
+    }
+    private val buf = FloatArray(taps)
+    private var pos = 0
+    private var ph = 0.0
+
+    fun process(x: Float, hz: Float): Float {
+        buf[pos] = x
+        var hx = 0f
+        var idx = pos
+        for (i in 0 until taps) { hx += h[i] * buf[idx]; if (--idx < 0) idx = taps - 1 }
+        var di = pos - mid
+        if (di < 0) di += taps
+        val xd = buf[di]
+        ph += 2.0 * PI * hz / sr
+        if (ph > 2.0 * PI) ph -= 2.0 * PI
+        val y = (xd * cos(ph) - hx * sin(ph)).toFloat()
+        if (++pos == taps) pos = 0
+        return y
+    }
+}
+
+/**
+ * Whole voice path: gain -> low-cut -> noise remover -> adaptive gate -> clarity EQ -> leveler (AGC)
+ * -> anti-howl shift -> feedback guard -> effect -> reverb -> soft limiter.
  */
 class VoiceChain(private val sr: Int) {
     private val hp = Biquad(); private var hpHz = -1
     private val presence = Biquad().also { it.peaking(sr, 3000.0, 0.9, 4.0) }
     private val box = Biquad().also { it.peaking(sr, 280.0, 1.0, -2.5) }
+    private val denoiser = SpectralDenoiser(sr)
+    private val shifter = FreqShifter(sr)
     private val guard = FeedbackGuard(sr)
-    private val reverb = Reverb(); private val echo = Echo(sr); private val shifter = PitchShifter()
+    private val reverb = Reverb(); private val echo = Echo(sr); private val pitch = PitchShifter()
     private var env = 0f; private var gate = 1f; private var hold = 0; private var ph = 0.0
+    private var floorRms = 0.001f
+    private var highMs = 0f
     private var tmp = FloatArray(1024)
     private var pw = 0f
     private var agc = 1f
+    private var shiftHz = 0
+    private var lastTrig = 0
+    private var fbPenalty = 0f
     var lastInRms = 0f
     val notches: Int get() = guard.activeNotches
 
     fun setGuard(g: Guard) { guard.level = g }
-
-    /** Transparent below 0.7, smoothly squeezes peaks towards 1.0 (no harsh clipping). */
-    private fun limit(x: Float): Float {
-        val a = abs(x)
-        if (a < 0.7f) return x
-        val y = 0.7f + 0.3f * tanh((a - 0.7f) / 0.3f)
-        return if (x < 0f) -y else y
-    }
+    fun setShiftHz(h: Int) { shiftHz = h }
 
     fun process(inp: ShortArray, n: Int, out: ShortArray, c: Config, outGain: Float, lowBatt: Boolean) {
         if (tmp.size < n) tmp = FloatArray(n)
         if (hpHz != c.highPassHz) { hpHz = c.highPassHz; hp.highpass(sr, hpHz.toDouble()) }
+        denoiser.level = if (lowBatt) 0 else c.noiseRed
         val gain = c.micGainPct / 100f
         val thr = 10.0.pow(c.gateDb / 20.0).toFloat()
+        val thrEff = max(thr, floorRms * 6f)        // gate follows the room's noise level
         val wet = if (lowBatt) 0f else c.reverbPct / 100f
         val fx = if (lowBatt) Fx.NONE else c.fx
         val holdMax = sr / 4
         var si = 0f
+        var sp = 0f
         var sg = 0f
-        // pass 1: input gain, low-cut, gate, clarity EQ
+        // pass 1: input gain, low-cut, noise remover, gate, clarity EQ
         for (i in 0 until n) {
             var x = inp[i] / 32768f
             si += x * x
-            x = hp.process(x * gain)
+            x = denoiser.process(hp.process(x * gain))
+            sp += x * x
             if (c.gateOn) {
                 val a = abs(x)
                 env = if (a > env) a else env * 0.9995f
-                if (env > thr) hold = holdMax else if (hold > 0) hold--
+                if (env > thrEff) hold = holdMax else if (hold > 0) hold--
                 val target = if (hold > 0) 1f else 0f
                 gate += (target - gate) * (if (target > gate) 0.05f else 0.002f)
                 x *= gate
@@ -282,39 +417,51 @@ class VoiceChain(private val sr: Int) {
         }
         lastInRms = sqrt(si / n)
 
-        // automatic leveler: brings your voice up to a steady, song-like loudness
+        // learn the room's noise level (ignores speech, adapts if the noise changes for good)
+        val br = sqrt(sp / n)
+        if (br < floorRms) floorRms = floorRms * 0.9f + br * 0.1f
+        else if (br < floorRms * 3f) { floorRms += (br - floorRms) * (n / (sr * 4f)); highMs = 0f }
+        else { highMs += n * 1000f / sr; if (highMs > 10000f) { floorRms = br * 0.5f; highMs = 0f } }
+        if (floorRms < 0.0003f) floorRms = 0.0003f
+
+        // feedback seen recently -> leveler is allowed less gain for a while
+        val trig = guard.triggers
+        if (trig != lastTrig) { fbPenalty = min(1f, fbPenalty + 0.3f * (trig - lastTrig)); lastTrig = trig }
+        fbPenalty = max(0f, fbPenalty - n / (sr * 45f))
+
+        // leveler: steady, song-like loudness without boosting background noise
         val g0 = agc
         if (c.loudness > 0) {
-            val blockPow = sg / n
             val up = (n / (0.01f * sr)).coerceAtMost(1f)
             val down = (n / (0.15f * sr)).coerceAtMost(1f)
+            val blockPow = sg / n
             pw += (blockPow - pw) * (if (blockPow > pw) up else down)
             val rms = sqrt(pw)
             val target = when (c.loudness) { 1 -> 0.10f; 2 -> 0.18f; else -> 0.28f }
-            val maxG = when (c.loudness) { 1 -> 8f; 2 -> 20f; else -> 40f }
-            if (rms > 0.006f) {   // below this it is background noise: hold the gain, do not boost it
+            val maxG = when (c.loudness) { 1 -> 6f; 2 -> 12f; else -> 20f } * (1f - 0.6f * fbPenalty)
+            if (rms > 0.006f) {
                 val want = (target / rms).coerceIn(0.6f, maxG)
                 agc += (want - agc) * (if (want < agc) 0.5f else 0.03f)
             }
+            if (agc > maxG) agc += (maxG - agc) * 0.2f
         } else agc = 1f
         val g1 = agc
 
-        // pass 2: leveler gain, feedback guard, effects, reverb, limiter
-        var so = 0f
+        // pass 2: leveler gain, anti-howl shift, feedback guard, effects, reverb, limiter
         for (i in 0 until n) {
             var x = tmp[i] * (g0 + (g1 - g0) * (i + 1) / n)
+            if (shiftHz > 0) x = shifter.process(x, shiftHz.toFloat())
             x = guard.process(x)
             x = when (fx) {
                 Fx.NONE -> x
                 Fx.ECHO -> x + echo.process(x) * 0.45f
                 Fx.ROBOT -> { ph += 2 * PI * 70 / sr; if (ph > 2 * PI) ph -= 2 * PI; x * (0.35f + 0.65f * sin(ph).toFloat()) }
-                Fx.CHILD -> shifter.process(x, 1.35f)
-                Fx.LOW -> shifter.process(x, 0.75f)
-                Fx.HARMONY -> x * 0.8f + shifter.process(x, 1.26f) * 0.5f
+                Fx.CHILD -> pitch.process(x, 1.35f)
+                Fx.LOW -> pitch.process(x, 0.75f)
+                Fx.HARMONY -> x * 0.8f + pitch.process(x, 1.26f) * 0.5f
             }
             if (wet > 0f) x += reverb.process(x) * wet * 1.5f
-            x = limit(x) * outGain
-            so += x * x
+            x = softLimit(x) * outGain
             out[i] = (x * 32767f).toInt().coerceIn(-32768, 32767).toShort()
         }
     }

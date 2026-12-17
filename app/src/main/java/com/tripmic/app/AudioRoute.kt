@@ -48,6 +48,25 @@ object AudioRoute {
         am.mode = AudioManager.MODE_NORMAL
     }
 
+    /**
+     * Android normally moves all sound to the wired jack when a wired mic/headset is plugged in,
+     * which silences the Bluetooth speaker. If a Bluetooth speaker is still connected, return it so
+     * our own audio (voice and announcements) can be sent there on purpose.
+     */
+    fun bluetoothOutWhenWired(ctx: Context): AudioDeviceInfo? {
+        val am = ctx.getSystemService(AudioManager::class.java)
+        val outs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        val wired = outs.any {
+            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+        }
+        if (!wired) return null
+        return outs.firstOrNull {
+            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                (Build.VERSION.SDK_INT >= 31 && (it.type == AudioDeviceInfo.TYPE_BLE_HEADSET || it.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+        }
+    }
+
     /** Best guess at where sound is going: headphones (low feedback risk) or a speaker (high). */
     fun outputInfo(ctx: Context): Pair<OutKind, String> {
         val am = ctx.getSystemService(AudioManager::class.java)

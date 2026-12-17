@@ -88,13 +88,18 @@ class MicEngine(
                 .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 .setBufferSizeInBytes(maxOf(minTrk, chunk * 4)).build()
             track = t
+            if (cfg.keepBt) AudioRoute.bluetoothOutWhenWired(ctx)?.let { t.setPreferredDevice(it) }
+            val extraMs = (if (cfg.noiseRed > 0) 2 * 256 * 1000 / sr else 0) + 1
             t.setBufferSizeInFrames(chunk * 2)
             var target = chunk * 2
             var lastUnder = 0
             var lastUnderCheck = 0L
-            MicState.appDelayMs.value = ((chunk + t.bufferSizeInFrames) * 1000f / sr).toInt()
+            MicState.appDelayMs.value = ((chunk + t.bufferSizeInFrames) * 1000f / sr).toInt() + extraMs
 
-            val chain = VoiceChain(sr).also { it.setGuard(guard) }
+            val chain = VoiceChain(sr).also {
+                it.setGuard(guard)
+                it.setShiftHz(if (kind == OutKind.HEADPHONES || guard == Guard.OFF) 0 else cfg.antiHowlHz)
+            }
             val inBuf = ShortArray(chunk)
             val outBuf = ShortArray(chunk)
             val chunkMs = chunk * 1000f / sr
@@ -126,7 +131,7 @@ class MicEngine(
                     if (u > lastUnder && target < chunk * 8) {
                         target += chunk
                         t.setBufferSizeInFrames(target)
-                        MicState.appDelayMs.value = ((chunk + t.bufferSizeInFrames) * 1000f / sr).toInt()
+                        MicState.appDelayMs.value = ((chunk + t.bufferSizeInFrames) * 1000f / sr).toInt() + extraMs
                     }
                     lastUnder = u
                 }

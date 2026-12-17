@@ -52,8 +52,8 @@ data class Config(
     val noiseSuppress: Boolean = false,
     val gateOn: Boolean = true,
     val gateDb: Int = -50,
-    val highPassHz: Int = 100,
-    val micGainPct: Int = 200,
+    val highPassHz: Int = 140,
+    val micGainPct: Int = 100,
     val reverbPct: Int = 0,
     val fx: Fx = Fx.NONE,
     val hangMs: Int = 500,
@@ -72,6 +72,10 @@ data class Config(
     val autoFetch: Boolean = true,
     val loudness: Int = 2,             // 0 off, 1 medium, 2 high, 3 max (automatic voice leveler)
     val clarity: Boolean = true,       // voice EQ: presence boost, less boxiness
+    val noiseRed: Int = 1,             // background-noise remover: 0 off, 1 medium, 2 strong
+    val antiHowlHz: Int = 3,           // tiny frequency shift that stops feedback building up (speaker only)
+    val ttsLoud: Int = 1,              // announcement loudness: 0 normal, 1 loud, 2 max
+    val keepBt: Boolean = true,        // keep sound on the Bluetooth speaker when a wired mic is plugged in
     val playerPkg: String = "",   // "" = auto (AIMP first)
     val phrases: List<Phrase> = DEFAULT_PHRASES,
     val names: List<String> = emptyList(),
@@ -135,7 +139,7 @@ object ConfigRepo {
             Mode.BUS -> c.copy(mode = m, trigger = Trigger.TOGGLE, duck = DuckMode.DUCK, reverbPct = 0, fx = Fx.NONE,
                 gateOn = true, noiseSuppress = false, guard = Guard.STRONG, hangMs = 900)
             Mode.KARAOKE -> c.copy(mode = m, trigger = Trigger.TOGGLE, duck = DuckMode.NONE, reverbPct = 25,
-                gateOn = false, noiseSuppress = false, latency = Latency.LOWEST)
+                gateOn = true, noiseSuppress = false, latency = Latency.LOWEST)
         }
     }
 
@@ -179,15 +183,18 @@ object ConfigRepo {
             quietTo = p.getInt("quietTo", d.quietTo), quietCapPct = p.getInt("quietCapPct", d.quietCapPct),
             limitPct = p.getInt("limitPct", d.limitPct), batterySaver = p.getBoolean("batterySaver", d.batterySaver),
             fontSp = p.getInt("fontSp", d.fontSp), secPerLine = p.getInt("secPerLine", d.secPerLine),
-            autoFetch = p.getBoolean("autoFetch", d.autoFetch), loudness = p.getInt("loudness", d.loudness), clarity = p.getBoolean("clarity", d.clarity), playerPkg = p.getString("playerPkg", d.playerPkg) ?: d.playerPkg,
+            autoFetch = p.getBoolean("autoFetch", d.autoFetch), loudness = p.getInt("loudness", d.loudness), clarity = p.getBoolean("clarity", d.clarity),
+            noiseRed = p.getInt("noiseRed", d.noiseRed), antiHowlHz = p.getInt("antiHowlHz", d.antiHowlHz),
+            ttsLoud = p.getInt("ttsLoud", d.ttsLoud), keepBt = p.getBoolean("keepBt", d.keepBt), playerPkg = p.getString("playerPkg", d.playerPkg) ?: d.playerPkg,
             phrases = p.phraseList("phrases", d.phrases), names = p.strList("names", d.names),
             favs = p.strList("favs", d.favs), recents = p.strList("recents", d.recents),
         )
-        // v2: louder, lower-delay defaults for existing installs
-        if (p.getInt("ver", 1) < 2) {
-            val m = loaded.copy(micGainPct = 200, noiseSuppress = false, limitPct = 100, loudness = 2, clarity = true)
+        // v3: noise removal, anti-feedback and louder announcements for existing installs
+        if (p.getInt("ver", 1) < 3) {
+            val m = loaded.copy(micGainPct = 100, noiseSuppress = false, limitPct = 100, loudness = 2, clarity = true,
+                highPassHz = 140, gateOn = true, noiseRed = 1, antiHowlHz = 3, ttsLoud = 1, keepBt = true)
             save(m)
-            prefs.edit().putInt("ver", 2).apply()
+            prefs.edit().putInt("ver", 3).apply()
             return m
         }
         return loaded
@@ -207,7 +214,8 @@ object ConfigRepo {
             .putBoolean("quietOn", c.quietOn).putInt("quietFrom", c.quietFrom).putInt("quietTo", c.quietTo)
             .putInt("quietCapPct", c.quietCapPct).putInt("limitPct", c.limitPct).putBoolean("batterySaver", c.batterySaver)
             .putInt("fontSp", c.fontSp).putInt("secPerLine", c.secPerLine)
-            .putInt("loudness", c.loudness).putBoolean("clarity", c.clarity).putBoolean("autoFetch", c.autoFetch).putString("playerPkg", c.playerPkg)
+            .putInt("loudness", c.loudness).putBoolean("clarity", c.clarity)
+            .putInt("noiseRed", c.noiseRed).putInt("antiHowlHz", c.antiHowlHz).putInt("ttsLoud", c.ttsLoud).putBoolean("keepBt", c.keepBt).putBoolean("autoFetch", c.autoFetch).putString("playerPkg", c.playerPkg)
             .putString("phrases", ph.toString())
             .putString("names", JSONArray(c.names).toString())
             .putString("favs", JSONArray(c.favs).toString())

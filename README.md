@@ -36,6 +36,16 @@ battery saver, backup and restore.
   and grow automatically only if the phone starts to crackle. The Mic tab shows the app's own delay in ms.
 * Bluetooth itself adds about 150-300 ms. Only a wired connection (3.5 mm, USB-C) or a low-latency Bluetooth codec can remove it.
 
+## v1.0.2: clearer voice, less feedback, louder announcements
+
+* **Background-noise remover** (spectral, Off / Medium / Strong; about -8 / -15 dB of steady noise in lab tests) and an **adaptive gate**
+  that follows the room's noise level, so engine, fan and crowd noise is cut between words.
+* **Anti-howl**: a tiny frequency shift (default 3 Hz, speakers only), a faster feedback detector (10 ms steps, 100 Hz - 8 kHz, wider
+  notches for low "boom") and the leveler automatically backs off for a while after any feedback is detected.
+* **Announcements** are rendered to audio, levelled and boosted before playing (Normal / Loud / Max).
+* **Wired mic + Bluetooth speaker**: our voice and announcements are sent to the Bluetooth speaker on purpose. Music from other apps follows
+  Android's own routing, which puts it on the wired jack - pick the Bluetooth speaker in Android's media output switcher.
+
 ## How the feedback guard works
 
 1. Detects the output: headphones -> Light, speaker -> Strong (Auto).

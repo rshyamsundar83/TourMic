@@ -106,6 +106,8 @@ fun MicTab() {
         msg?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         Text(T("Voice loudness", "குரல் ஒலி அளவு"))
         Choice(cfg.loudness, listOf(0 to T("Off", "இல்லை"), 1 to T("Medium", "நடுத்தரம்"), 2 to T("High", "அதிகம்"), 3 to T("Max", "மிக அதிகம்"))) { v -> ConfigRepo.update { it.copy(loudness = v) } }
+        Text(T("Background noise reduction", "பின்னணி இரைச்சல் குறைப்பு"))
+        Choice(cfg.noiseRed, listOf(0 to T("Off", "இல்லை"), 1 to T("Medium", "நடுத்தரம்"), 2 to T("Strong", "வலிமை"))) { v -> ConfigRepo.update { it.copy(noiseRed = v) } }
         SwitchRow(T("Mute my mic", "என் மைக்கை மியூட் செய்"), muted) { MicState.muted.value = it }
         SliderRow(T("Mic volume", "மைக் ஒலியளவு"), cfg.micGainPct, 20..1000, "%") { v -> ConfigRepo.update { it.copy(micGainPct = v) } }
         if (cfg.advanced) SliderRow(T("Reverb", "எதிரொலி விளைவு"), cfg.reverbPct, 0..100, "%") { v -> ConfigRepo.update { it.copy(reverbPct = v) } }
