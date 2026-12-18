@@ -143,6 +143,23 @@ class FeedbackGuard(private val sr: Int) {
 
     val activeNotches: Int get() = life.count { it > 0 }
 
+    /** (frequency Hz, gain dB) of the filters that are active now. */
+    fun exportNotches(): List<Pair<Double, Double>> =
+        (0 until maxNotches).filter { life[it] > 0 }.map { freq[it] to gains[it] }
+
+    /** Filters learned by the room check: always on. */
+    fun preload(list: List<Pair<Double, Double>>) {
+        var i = 0
+        for ((f, g) in list) {
+            if (i >= maxNotches) break
+            freq[i] = f; gains[i] = g
+            filters[i].peaking(sr, f, if (f < 400.0) 8.0 else 20.0, g)
+            filters[i].reset()
+            life[i] = Int.MAX_VALUE / 2
+            i++
+        }
+    }
+
     fun process(x: Float): Float {
         if (level == Guard.OFF) return x
         ring[pos] = x
@@ -358,14 +375,126 @@ class FreqShifter(private val sr: Int) {
 }
 
 /**
- * Whole voice path: gain -> low-cut -> noise remover -> adaptive gate -> clarity EQ -> leveler (AGC)
- * -> anti-howl shift -> feedback guard -> effect -> reverb -> soft limiter.
+ * Echo canceller (partitioned-block frequency-domain NLMS). The reference is our own output, so it removes
+ * our voice coming back through the room / Bluetooth speaker (up to about 0.45 s later). Adds ~11 ms of delay.
+ * [lag] must be at least the largest audio chunk the engine processes at once.
  */
-class VoiceChain(private val sr: Int) {
+class EchoCanceller(private val lag: Int) {
+    private val b = 512
+    private val n = 1024
+    private val parts = 44
+    private val fft = Fft(n)
+    private val xr = Array(parts) { FloatArray(b + 1) }
+    private val xi = Array(parts) { FloatArray(b + 1) }
+    private val wr = Array(parts) { FloatArray(b + 1) }
+    private val wi = Array(parts) { FloatArray(b + 1) }
+    private var head = 0
+    private val pw = FloatArray(b + 1) { 1e-3f }
+    private val mask = (1 shl 16) - 1
+    private val ring = FloatArray(1 shl 16)
+    private var refCount = 0L
+    private var micCount = 0L
+    private val mic = FloatArray(b)
+    private val err = FloatArray(b)
+    private val ready = FloatArray(b)
+    private var cnt = 0
+    private val tr = FloatArray(n)
+    private val ti = FloatArray(n)
+    private var hist = 1f
+    private var rr = 0
+
+    /** Call with every sample that is sent to the speaker. */
+    fun pushRef(v: Float) { ring[(refCount and mask.toLong()).toInt()] = v; refCount++ }
+
+    fun process(x: Float): Float {
+        val y = ready[cnt]
+        mic[cnt] = x
+        micCount++
+        if (++cnt == b) { block(); cnt = 0 }
+        return y
+    }
+
+    private fun ifft() {
+        for (i in 0 until n) ti[i] = -ti[i]
+        fft.forward(tr, ti)
+        val s = 1f / n
+        for (i in 0 until n) { tr[i] *= s; ti[i] = -ti[i] * s }
+    }
+
+    private fun mirror() { for (k in 1 until b) { tr[n - k] = tr[k]; ti[n - k] = -ti[k] } }
+
+    private fun block() {
+        val m = micCount
+        val start = m - lag - n
+        if (start < 0 || refCount < m - lag) { System.arraycopy(mic, 0, ready, 0, b); return }
+        for (i in 0 until n) { tr[i] = ring[((start + i) and mask.toLong()).toInt()]; ti[i] = 0f }
+        fft.forward(tr, ti)
+        head = (head - 1 + parts) % parts
+        System.arraycopy(tr, 0, xr[head], 0, b + 1)
+        System.arraycopy(ti, 0, xi[head], 0, b + 1)
+        // echo estimate
+        for (k in 0..b) {
+            var sr = 0f; var si = 0f
+            for (p in 0 until parts) {
+                val h = (head + p) % parts
+                val a = xr[h][k]; val bb = xi[h][k]; val c = wr[p][k]; val d = wi[p][k]
+                sr += a * c - bb * d; si += a * d + bb * c
+            }
+            tr[k] = sr; ti[k] = si
+        }
+        mirror(); ifft()
+        var ey = 0f; var yy = 0f; var dd = 0f
+        for (i in 0 until b) {
+            val yv = tr[b + i]
+            val e = mic[i] - yv
+            err[i] = e; ey += e * e; yy += yv * yv; dd += mic[i] * mic[i]
+        }
+        // error spectrum
+        for (i in 0 until b) { tr[i] = 0f; tr[b + i] = err[i] }
+        java.util.Arrays.fill(ti, 0f)
+        fft.forward(tr, ti)
+        for (k in 0..b) {
+            var s = 0f
+            for (p in 0 until parts) { val h = (head + p) % parts; s += xr[h][k] * xr[h][k] + xi[h][k] * xi[h][k] }
+            pw[k] = 0.9f * pw[k] + 0.1f * s
+        }
+        val mu = if (ey < 2f * yy + 1e-6f) 0.4f else 0.08f      // near-end talking: adapt slowly
+        for (k in 0..b) {
+            val g = mu / (pw[k] + 1e-6f)
+            val er = tr[k]; val ei = ti[k]
+            for (p in 0 until parts) {
+                val h = (head + p) % parts
+                val a = xr[h][k]; val bb = xi[h][k]
+                wr[p][k] += g * (a * er + bb * ei)
+                wi[p][k] += g * (a * ei - bb * er)
+            }
+        }
+        // keep the filter causal: constrain one partition per block
+        val p = rr; rr = (rr + 1) % parts
+        for (k in 0..b) { tr[k] = wr[p][k]; ti[k] = wi[p][k] }
+        mirror(); ifft()
+        for (i in b until n) { tr[i] = 0f; ti[i] = 0f }
+        for (i in 0 until b) ti[i] = 0f
+        fft.forward(tr, ti)
+        System.arraycopy(tr, 0, wr[p], 0, b + 1)
+        System.arraycopy(ti, 0, wi[p], 0, b + 1)
+        // safeguard: only use the result once it really reduces the echo
+        hist = hist * 0.8f + 0.2f * (ey / (dd + 1e-9f))
+        System.arraycopy(if (hist < 0.9f) err else mic, 0, ready, 0, b)
+    }
+}
+
+/**
+ * Whole voice path: echo canceller -> gain -> low-cut -> AI/spectral noise remover -> adaptive gate -> clarity EQ
+ * -> leveler (AGC) -> anti-howl shift -> feedback guard -> effect -> reverb -> soft limiter.
+ */
+class VoiceChain(private val sr: Int, private val maxChunk: Int = 1024) {
     private val hp = Biquad(); private var hpHz = -1
     private val presence = Biquad().also { it.peaking(sr, 3000.0, 0.9, 4.0) }
     private val box = Biquad().also { it.peaking(sr, 280.0, 1.0, -2.5) }
     private val denoiser = SpectralDenoiser(sr)
+    private val rn: RnNoise? = if (sr == 48000 && RnNoise.available) RnNoise() else null
+    private var aec: EchoCanceller? = null
     private val shifter = FreqShifter(sr)
     private val guard = FeedbackGuard(sr)
     private val reverb = Reverb(); private val echo = Echo(sr); private val pitch = PitchShifter()
@@ -378,32 +507,53 @@ class VoiceChain(private val sr: Int) {
     private var shiftHz = 0
     private var lastTrig = 0
     private var fbPenalty = 0f
+    private var roomSafe = 0f
+    private var calib = false
+    private var calibGain = 1f
+    private var calibDb = 0f
+    private var baseTrig = 0
+    var calibFirstHowlDb = Float.NaN
     var lastInRms = 0f
     val notches: Int get() = guard.activeNotches
+    val aiAvailable: Boolean get() = rn != null
 
     fun setGuard(g: Guard) { guard.level = g }
     fun setShiftHz(h: Int) { shiftHz = h }
+    fun release() { rn?.release() }
+
+    /** Filters and safe gain found by the room check. */
+    fun setRoom(list: List<Pair<Double, Double>>, safeGain: Float) { guard.preload(list); roomSafe = safeGain }
+
+    fun startCalibration() { calib = true; baseTrig = guard.triggers; calibFirstHowlDb = Float.NaN; guard.level = Guard.STRONG }
+    fun setCalibDb(db: Float) { calibDb = db; calibGain = 10f.pow(db / 20f) }
+    fun exportNotches() = guard.exportNotches()
+    val calibHowls: Int get() = guard.triggers - baseTrig
 
     fun process(inp: ShortArray, n: Int, out: ShortArray, c: Config, outGain: Float, lowBatt: Boolean) {
         if (tmp.size < n) tmp = FloatArray(n)
         if (hpHz != c.highPassHz) { hpHz = c.highPassHz; hp.highpass(sr, hpHz.toDouble()) }
-        denoiser.level = if (lowBatt) 0 else c.noiseRed
-        val gain = c.micGainPct / 100f
+        val ai = rn != null && c.aiNoise && !calib && !lowBatt
+        denoiser.level = if (ai || calib || lowBatt) 0 else c.noiseRed
+        val useAec = c.aec && !calib
+        if (useAec && aec == null) aec = EchoCanceller(maxChunk)
+        val ae = if (useAec) aec else null
+        val gain = c.micGainPct / 100f * (if (calib) calibGain else 1f)
         val thr = 10.0.pow(c.gateDb / 20.0).toFloat()
-        val thrEff = max(thr, floorRms * 6f)        // gate follows the room's noise level
-        val wet = if (lowBatt) 0f else c.reverbPct / 100f
-        val fx = if (lowBatt) Fx.NONE else c.fx
+        val thrEff = max(thr, floorRms * 6f)
+        val wet = if (lowBatt || calib) 0f else c.reverbPct / 100f
+        val fx = if (lowBatt || calib) Fx.NONE else c.fx
         val holdMax = sr / 4
         var si = 0f
         var sp = 0f
         var sg = 0f
-        // pass 1: input gain, low-cut, noise remover, gate, clarity EQ
         for (i in 0 until n) {
             var x = inp[i] / 32768f
             si += x * x
-            x = denoiser.process(hp.process(x * gain))
+            if (ae != null) x = ae.process(x)
+            x = hp.process(x * gain)
+            x = if (ai) rn!!.process(x) else denoiser.process(x)
             sp += x * x
-            if (c.gateOn) {
+            if (c.gateOn && !calib) {
                 val a = abs(x)
                 env = if (a > env) a else env * 0.9995f
                 if (env > thrEff) hold = holdMax else if (hold > 0) hold--
@@ -411,35 +561,35 @@ class VoiceChain(private val sr: Int) {
                 gate += (target - gate) * (if (target > gate) 0.05f else 0.002f)
                 x *= gate
             }
-            if (c.clarity) x = box.process(presence.process(x))
+            if (c.clarity && !calib) x = box.process(presence.process(x))
             tmp[i] = x
             sg += x * x
         }
         lastInRms = sqrt(si / n)
 
-        // learn the room's noise level (ignores speech, adapts if the noise changes for good)
         val br = sqrt(sp / n)
         if (br < floorRms) floorRms = floorRms * 0.9f + br * 0.1f
         else if (br < floorRms * 3f) { floorRms += (br - floorRms) * (n / (sr * 4f)); highMs = 0f }
         else { highMs += n * 1000f / sr; if (highMs > 10000f) { floorRms = br * 0.5f; highMs = 0f } }
         if (floorRms < 0.0003f) floorRms = 0.0003f
 
-        // feedback seen recently -> leveler is allowed less gain for a while
         val trig = guard.triggers
         if (trig != lastTrig) { fbPenalty = min(1f, fbPenalty + 0.3f * (trig - lastTrig)); lastTrig = trig }
         fbPenalty = max(0f, fbPenalty - n / (sr * 45f))
+        if (calib && calibFirstHowlDb.isNaN() && guard.triggers > baseTrig) calibFirstHowlDb = calibDb
 
-        // leveler: steady, song-like loudness without boosting background noise
         val g0 = agc
-        if (c.loudness > 0) {
+        if (c.loudness > 0 && !calib) {
             val up = (n / (0.01f * sr)).coerceAtMost(1f)
             val down = (n / (0.15f * sr)).coerceAtMost(1f)
             val blockPow = sg / n
             pw += (blockPow - pw) * (if (blockPow > pw) up else down)
             val rms = sqrt(pw)
             val target = when (c.loudness) { 1 -> 0.10f; 2 -> 0.18f; else -> 0.28f }
-            val maxG = when (c.loudness) { 1 -> 6f; 2 -> 12f; else -> 20f } * (1f - 0.6f * fbPenalty)
-            if (rms > 0.006f) {
+            var maxG = when (c.loudness) { 1 -> 6f; 2 -> 12f; else -> 20f } * (1f - 0.6f * fbPenalty)
+            if (roomSafe > 0f) maxG = min(maxG, max(1f, roomSafe / max(gain, 0.1f)))
+            val voiced = rn == null || !ai || rn.vad > 0.5f
+            if (rms > 0.006f && voiced) {
                 val want = (target / rms).coerceIn(0.6f, maxG)
                 agc += (want - agc) * (if (want < agc) 0.5f else 0.03f)
             }
@@ -447,10 +597,9 @@ class VoiceChain(private val sr: Int) {
         } else agc = 1f
         val g1 = agc
 
-        // pass 2: leveler gain, anti-howl shift, feedback guard, effects, reverb, limiter
         for (i in 0 until n) {
             var x = tmp[i] * (g0 + (g1 - g0) * (i + 1) / n)
-            if (shiftHz > 0) x = shifter.process(x, shiftHz.toFloat())
+            if (shiftHz > 0 && !calib) x = shifter.process(x, shiftHz.toFloat())
             x = guard.process(x)
             x = when (fx) {
                 Fx.NONE -> x
@@ -462,6 +611,7 @@ class VoiceChain(private val sr: Int) {
             }
             if (wet > 0f) x += reverb.process(x) * wet * 1.5f
             x = softLimit(x) * outGain
+            ae?.pushRef(x)
             out[i] = (x * 32767f).toInt().coerceIn(-32768, 32767).toShort()
         }
     }

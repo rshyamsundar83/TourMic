@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
@@ -13,16 +14,19 @@ import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.service.quicksettings.TileService
+import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 
-/** Foreground service: live mic, announcements (TTS), reminders, panic mute, audio focus. */
+/** Foreground service: live mic, announcements, reminders, room check, group hosting / singing, panic mute. */
 class MicService : Service() {
     companion object {
         const val ACTION_START = "com.tripmic.app.START"
@@ -33,26 +37,40 @@ class MicService : Service() {
         const val ACTION_PANIC = "com.tripmic.app.PANIC"
         const val ACTION_REMIND = "com.tripmic.app.REMIND"
         const val ACTION_CANCEL = "com.tripmic.app.CANCEL"
+        const val ACTION_CALIBRATE = "com.tripmic.app.CALIBRATE"
+        const val ACTION_HOST_START = "com.tripmic.app.HOST_START"
+        const val ACTION_HOST_STOP = "com.tripmic.app.HOST_STOP"
+        const val ACTION_GUEST_JOIN = "com.tripmic.app.GUEST_JOIN"
+        const val ACTION_GUEST_LEAVE = "com.tripmic.app.GUEST_LEAVE"
         const val EXTRA_AUTO = "auto"
         const val EXTRA_TEXT = "text"
         const val EXTRA_REPEAT = "repeat"
         const val EXTRA_MIN = "min"
         const val EXTRA_EVERY = "every"
         const val EXTRA_ID = "id"
+        const val EXTRA_HOST = "host"
+        const val EXTRA_NAME = "name"
+        const val EXTRA_PIN = "pin"
         private const val CH = "tripmic"
         private const val NID = 7
 
         fun send(
-            ctx: android.content.Context, action: String, auto: Boolean = false, text: String? = null,
+            ctx: Context, action: String, auto: Boolean = false, text: String? = null,
             repeat: Int = -1, min: Int = 0, every: Int = 0, id: Long = 0L,
+            host: String? = null, name: String? = null, pin: String? = null,
         ) {
-            if ((action == ACTION_START || action == ACTION_TOGGLE) && !hasMic(ctx)) {
+            val needsMic = action == ACTION_START || action == ACTION_TOGGLE || action == ACTION_CALIBRATE ||
+                action == ACTION_HOST_START || action == ACTION_GUEST_JOIN
+            if (needsMic && !hasMic(ctx)) {
                 MicState.message.value = tr("Allow microphone permission first", "முதலில் மைக் அனுமதியை வழங்கவும்"); return
             }
             val i = Intent(ctx, MicService::class.java).setAction(action)
                 .putExtra(EXTRA_AUTO, auto).putExtra(EXTRA_REPEAT, repeat)
                 .putExtra(EXTRA_MIN, min).putExtra(EXTRA_EVERY, every).putExtra(EXTRA_ID, id)
             text?.let { i.putExtra(EXTRA_TEXT, it) }
+            host?.let { i.putExtra(EXTRA_HOST, it) }
+            name?.let { i.putExtra(EXTRA_NAME, it) }
+            pin?.let { i.putExtra(EXTRA_PIN, it) }
             try { ContextCompat.startForegroundService(ctx, i) }
             catch (e: Exception) { MicState.message.value = tr("Open the app once and try again", "செயலியை ஒருமுறை திறந்து மீண்டும் முயற்சிக்கவும்") }
         }
@@ -61,14 +79,33 @@ class MicService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var am: AudioManager
     private var engine: MicEngine? = null
+    private var singer: SingerEngine? = null
     private var focus: AudioFocusRequest? = null
     private lateinit var speaker: Speaker
     private val timers = HashMap<Long, Runnable>()
+    private var keys: MediaSession? = null
+    private var lyricsTitle = ""
+    private var lyricsText = ""
 
     private val releaseRunnable = Runnable {
         focus?.let { am.abandonAudioFocusRequest(it) }
         focus = null
         if (idle()) shutdown()
+    }
+
+    /** Every 250 ms: tell guests what is playing; leave the group if the connection is lost. */
+    private val tick = object : Runnable {
+        override fun run() {
+            if (GroupHost.running.value) {
+                val info = PlayerBridge.info(this@MicService)
+                val title = info?.title ?: ""
+                if (title != lyricsTitle) { lyricsTitle = title; lyricsText = if (title.isBlank()) "" else LyricsStore.load(this@MicService, title) ?: "" }
+                GroupHost.autoMix = ConfigRepo.config.value.autoMix
+                GroupHost.pushState(info, lyricsText)
+            }
+            if (singer != null && GroupGuest.status.value != "connected") stopSinger()
+            if (GroupHost.running.value || singer != null || GroupGuest.status.value == "connecting") handler.postDelayed(this, 250)
+        }
     }
 
     private val deviceCb = object : AudioDeviceCallback() {
@@ -99,7 +136,10 @@ class MicService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
         val auto = intent?.getBooleanExtra(EXTRA_AUTO, false) ?: false
-        promote(engine != null || action == ACTION_START || action == ACTION_TOGGLE)
+        val mic = engine != null || singer != null || action == ACTION_START || action == ACTION_TOGGLE ||
+            action == ACTION_CALIBRATE || action == ACTION_HOST_START || action == ACTION_GUEST_JOIN
+        promote(mic)
+        syncKeys()
         when (action) {
             ACTION_START -> startMic(auto)
             ACTION_STOP -> stopMic()
@@ -111,9 +151,48 @@ class MicService : Service() {
                 remind(it.getStringExtra(EXTRA_TEXT).orEmpty(), it.getIntExtra(EXTRA_MIN, 1), it.getIntExtra(EXTRA_EVERY, 0))
             }
             ACTION_CANCEL -> cancelReminder(intent?.getLongExtra(EXTRA_ID, 0L) ?: 0L)
+            ACTION_CALIBRATE -> startMic(false, calibrate = true)
+            ACTION_HOST_START -> {
+                GroupHost.start(this, intent?.getStringExtra(EXTRA_PIN) ?: "0000")
+                if (engine == null) startMic(false)
+                handler.removeCallbacks(tick); handler.post(tick)
+            }
+            ACTION_HOST_STOP -> { GroupHost.stop(); handler.removeCallbacks(tick); stopMic() }
+            ACTION_GUEST_JOIN -> {
+                val host = intent?.getStringExtra(EXTRA_HOST).orEmpty()
+                val name = intent?.getStringExtra(EXTRA_NAME).orEmpty().ifBlank { "Singer" }
+                val pin = intent?.getStringExtra(EXTRA_PIN).orEmpty()
+                GroupGuest.connect(host, name, pin) { handler.post { startSinger() } }
+                handler.removeCallbacks(tick); handler.post(tick)
+            }
+            ACTION_GUEST_LEAVE -> { stopSinger(); GroupGuest.disconnect() }
         }
         if (idle()) shutdown() else updateNotification()
         return START_NOT_STICKY
+    }
+
+    // ---- headset button as a talk key ----
+    private fun syncKeys() {
+        val want = ConfigRepo.config.value.headsetKey
+        if (want && keys == null) {
+            val s = MediaSession(this, "TripMicKeys")
+            s.setCallback(object : MediaSession.Callback() {
+                override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
+                    @Suppress("DEPRECATION")
+                    val ev = mediaButtonIntent.getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT) ?: return false
+                    if (ev.action == KeyEvent.ACTION_DOWN && ev.keyCode in intArrayOf(
+                            KeyEvent.KEYCODE_HEADSETHOOK, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE)) {
+                        handler.post { if (engine != null) stopMic() else startMic(false) }
+                        return true
+                    }
+                    return false
+                }
+            })
+            s.setPlaybackState(PlaybackState.Builder().setActions(PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE)
+                .setState(PlaybackState.STATE_PLAYING, 0L, 1f).build())
+            s.isActive = true
+            keys = s
+        } else if (!want && keys != null) { keys?.release(); keys = null }
     }
 
     // ---- foreground ----
@@ -138,6 +217,9 @@ class MicService : Service() {
         fun act(a: String, code: Int) = PendingIntent.getService(this, code,
             Intent(this, MicService::class.java).setAction(a), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val text = when {
+            MicState.calibrating.value -> tr("Room check - please stay quiet", "அறை சோதனை - அமைதியாக இருங்கள்")
+            GroupHost.running.value -> tr("Hosting a group (${GroupHost.singers.value.size} singers)", "குழுவை நடத்துகிறது (${GroupHost.singers.value.size} பாடகர்கள்)")
+            singer != null -> tr("Singing with the group", "குழுவுடன் பாடுகிறது")
             engine != null -> tr("Mic is live", "மைக் இயங்குகிறது")
             MicState.speaking.value -> tr("Announcing...", "அறிவிக்கிறது...")
             MicState.reminders.value.isNotEmpty() -> tr("Reminders scheduled", "நினைவூட்டல்கள் அமைக்கப்பட்டுள்ளன")
@@ -156,7 +238,9 @@ class MicService : Service() {
         getSystemService(NotificationManager::class.java).notify(NID, buildNotification())
     }
 
-    private fun idle() = engine == null && !MicState.speaking.value && focus == null && MicState.reminders.value.isEmpty()
+    private fun idle() = engine == null && singer == null && !MicState.speaking.value && focus == null &&
+        MicState.reminders.value.isEmpty() && !GroupHost.running.value && GroupGuest.status.value != "connected" &&
+        GroupGuest.status.value != "connecting"
 
     private fun shutdown() {
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -191,14 +275,15 @@ class MicService : Service() {
     }
 
     // ---- mic ----
-    private fun startMic(auto: Boolean) {
+    private fun startMic(auto: Boolean, calibrate: Boolean = false) {
         if (engine != null) return
         val cfg = ConfigRepo.config.value
         MicState.message.value = null
-        requestFocus(cfg.duck)
-        if (cfg.chime && cfg.mode != Mode.KARAOKE) Chime.play()
+        requestFocus(if (calibrate) DuckMode.PAUSE else cfg.duck)
+        if (!calibrate && cfg.chime && cfg.mode != Mode.KARAOKE) Chime.play()
         am.registerAudioDeviceCallback(deviceCb, handler)
-        engine = MicEngine(applicationContext, if (auto) cfg.autoStopSec else 0) { handler.post { stopMic() } }.also { it.start() }
+        if (calibrate) { MicState.calibrating.value = true; MicState.calibProgress.value = 0f }
+        engine = MicEngine(applicationContext, if (auto) cfg.autoStopSec else 0, calibrate) { handler.post { stopMic() } }.also { it.start() }
         MicState.running.value = true
         surfaces()
     }
@@ -211,8 +296,22 @@ class MicService : Service() {
         runCatching { am.unregisterAudioDeviceCallback(deviceCb) }
         MicState.running.value = false
         MicState.level.value = 0f
+        MicState.calibrating.value = false
         scheduleRelease()
         surfaces()
+        if (idle()) shutdown() else updateNotification()
+    }
+
+    // ---- group singing (guest side) ----
+    private fun startSinger() {
+        if (singer != null || GroupGuest.status.value != "connected") return
+        singer = SingerEngine(applicationContext).also { it.start() }
+        updateNotification()
+    }
+
+    private fun stopSinger() {
+        singer?.stop(); singer = null
+        if (GroupGuest.status.value == "connected") GroupGuest.disconnect()
         if (idle()) shutdown() else updateNotification()
     }
 
@@ -224,6 +323,7 @@ class MicService : Service() {
         MicState.speaking.value = true
         MicState.message.value = null
         requestFocus(if (cfg.duck == DuckMode.NONE) DuckMode.DUCK else cfg.duck)
+        if (GroupHost.running.value) GroupHost.message(text)
         if (cfg.chime) {
             Thread {
                 Chime.playBlocking()
@@ -269,6 +369,10 @@ class MicService : Service() {
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
         engine?.stop(); engine = null
+        singer?.stop(); singer = null
+        GroupHost.stop()
+        if (GroupGuest.status.value != "idle") GroupGuest.disconnect()
+        keys?.release(); keys = null
         speaker.shutdown()
         focus?.let { am.abandonAudioFocusRequest(it) }
         MicState.running.value = false

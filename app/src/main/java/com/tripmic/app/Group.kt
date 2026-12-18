@@ -1,0 +1,349 @@
+package com.tripmic.app
+
+import android.content.Context
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.BufferedWriter
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.max
+import kotlin.math.sqrt
+
+/** G.711 mu-law: 16-bit -> 8-bit, so each singer needs only about 400 kbit/s on Wi-Fi. */
+object Ulaw {
+    private const val BIAS = 0x84
+    private const val CLIP = 32635
+
+    fun enc(pcm: Int): Byte {
+        var s = pcm
+        val sign = if (s < 0) { s = -s; 0x80 } else 0
+        if (s > CLIP) s = CLIP
+        s += BIAS
+        var exp = 7
+        var mask = 0x4000
+        while (exp > 0 && (s and mask) == 0) { exp--; mask = mask shr 1 }
+        val mant = (s shr (exp + 3)) and 0x0F
+        return (sign or (exp shl 4) or mant).inv().toByte()
+    }
+
+    fun dec(b: Byte): Int {
+        val u = b.toInt().inv() and 0xFF
+        val exp = (u shr 4) and 7
+        val mant = u and 0x0F
+        val s = (((mant shl 3) + BIAS) shl exp) - BIAS
+        return if ((u and 0x80) != 0) -s else s
+    }
+}
+
+fun localIps(): List<String> = try {
+    NetworkInterface.getNetworkInterfaces().toList().flatMap { ni ->
+        ni.inetAddresses.toList().filter { !it.isLoopbackAddress && it.isSiteLocalAddress && it.hostAddress?.contains(':') == false }
+            .mapNotNull { it.hostAddress }
+    }
+} catch (e: Exception) { emptyList() }
+
+class RemoteSinger(val id: Int, var name: String, val ip: String, val out: BufferedWriter) {
+    val ring = FloatArray(1 shl 15)
+    @Volatile var wr = 0L
+    @Volatile var rd = 0L
+    @Volatile var started = false
+    @Volatile var gainPct = 100
+    @Volatile var muted = false
+    @Volatile var level = 0f
+    var curGain = 1f
+    var tmp = FloatArray(1024)
+    var rms = 0f
+}
+
+data class SingerUi(val id: Int, val name: String, val level: Float, val gainPct: Int, val muted: Boolean)
+
+/** The phone that is connected to the speaker: mixes every guest singer into the sound. */
+object GroupHost {
+    const val TCP_PORT = 47800
+    const val UDP_PORT = 47801
+    private const val MASK = (1 shl 15) - 1
+
+    val running = MutableStateFlow(false)
+    val singers = MutableStateFlow<List<SingerUi>>(emptyList())
+    val address = MutableStateFlow("")
+    @Volatile var pin = "0000"
+    @Volatile var autoMix = true
+
+    private val map = ConcurrentHashMap<Int, RemoteSinger>()
+    private var server: ServerSocket? = null
+    private var udp: DatagramSocket? = null
+    private var nsd: NsdManager? = null
+    private var nsdListener: NsdManager.RegistrationListener? = null
+    private val main by lazy { Handler(Looper.getMainLooper()) }
+    @Volatile private var curTitle = ""
+    @Volatile private var curLyrics = ""
+    private var nextId = 1
+    private var mix = FloatArray(1024)
+
+    fun start(ctx: Context, pinCode: String) {
+        if (running.value) return
+        pin = pinCode
+        running.value = true
+        address.value = localIps().joinToString("  ").ifEmpty { "?" } + "   PIN $pinCode"
+        Thread {
+            try {
+                val ss = ServerSocket(TCP_PORT); server = ss
+                while (running.value) { val s = ss.accept(); Thread { client(s) }.start() }
+            } catch (e: Exception) { }
+        }.start()
+        Thread {
+            try {
+                val ds = DatagramSocket(UDP_PORT); udp = ds
+                val buf = ByteArray(1500)
+                val p = DatagramPacket(buf, buf.size)
+                while (running.value) { ds.receive(p); audio(buf, p.length, p.address.hostAddress ?: "") }
+            } catch (e: Exception) { }
+        }.start()
+        try {
+            val m = ctx.getSystemService(Context.NSD_SERVICE) as NsdManager
+            val info = NsdServiceInfo().apply { serviceName = "TripMic-" + Build.MODEL.replace(' ', '_'); serviceType = "_tripmic._tcp."; port = TCP_PORT }
+            val l = object : NsdManager.RegistrationListener {
+                override fun onServiceRegistered(i: NsdServiceInfo) {}
+                override fun onRegistrationFailed(i: NsdServiceInfo, e: Int) {}
+                override fun onServiceUnregistered(i: NsdServiceInfo) {}
+                override fun onUnregistrationFailed(i: NsdServiceInfo, e: Int) {}
+            }
+            m.registerService(info, NsdManager.PROTOCOL_DNS_SD, l)
+            nsd = m; nsdListener = l
+        } catch (e: Exception) { }
+    }
+
+    fun stop() {
+        running.value = false
+        runCatching { server?.close() }; runCatching { udp?.close() }
+        runCatching { nsdListener?.let { nsd?.unregisterService(it) } }
+        for (s in map.values) runCatching { s.out.close() }
+        map.clear(); singers.value = emptyList()
+        server = null; udp = null; nsd = null; nsdListener = null
+    }
+
+    private fun refresh() {
+        singers.value = map.values.sortedBy { it.id }.map { SingerUi(it.id, it.name, it.level, it.gainPct, it.muted) }
+    }
+
+    private fun send(s: RemoteSinger, j: JSONObject) {
+        try { synchronized(s.out) { s.out.write(j.toString()); s.out.write("\n"); s.out.flush() } } catch (e: Exception) { }
+    }
+
+    private fun client(sock: Socket) {
+        var me: RemoteSinger? = null
+        try {
+            sock.tcpNoDelay = true
+            val rd = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
+            val wr = BufferedWriter(OutputStreamWriter(sock.getOutputStream(), Charsets.UTF_8))
+            val hello = JSONObject(rd.readLine() ?: return)
+            if (hello.optString("t") != "hello" || hello.optString("pin") != pin) {
+                wr.write("{\"t\":\"deny\"}\n"); wr.flush(); sock.close(); return
+            }
+            val id = synchronized(this) { nextId++ and 0xFF }.let { if (it == 0) 1 else it }
+            val s = RemoteSinger(id, hello.optString("name", "Singer").take(24), sock.inetAddress.hostAddress ?: "", wr)
+            me = s; map[id] = s
+            send(s, JSONObject().put("t", "welcome").put("id", id).put("udp", UDP_PORT))
+            if (curTitle.isNotEmpty()) send(s, JSONObject().put("t", "lyrics").put("title", curTitle).put("text", curLyrics))
+            refresh()
+            while (true) {
+                val line = rd.readLine() ?: break
+                val j = JSONObject(line)
+                if (j.optString("t") == "request") {
+                    val song = j.optString("song"); val who = s.name
+                    main.post { SingerQueue.items.add(SingerQueue.Entry(who, song)) }
+                }
+            }
+        } catch (e: Exception) {
+        } finally {
+            me?.let { map.remove(it.id); refresh() }
+            runCatching { sock.close() }
+        }
+    }
+
+    private fun audio(b: ByteArray, len: Int, ip: String) {
+        if (len < 6 || b[0] != 'T'.code.toByte() || b[1] != 'M'.code.toByte()) return
+        val s = map[b[2].toInt() and 0xFF] ?: return
+        if (s.ip != ip || s.muted) return
+        var w = s.wr
+        for (i in 5 until len) { s.ring[(w and MASK.toLong()).toInt()] = Ulaw.dec(b[i]) / 32768f; w++ }
+        s.wr = w
+    }
+
+    /** Called on the audio thread: adds every singer to [out]. */
+    fun mixInto(out: ShortArray, n: Int) {
+        if (map.isEmpty()) return
+        if (mix.size < n) mix = FloatArray(n)
+        java.util.Arrays.fill(mix, 0, n, 0f)
+        var maxRms = 0f
+        for (s in map.values) {
+            if (s.tmp.size < n) s.tmp = FloatArray(n)
+            var avail = s.wr - s.rd
+            if (avail > 12000) { s.rd = s.wr - 2400; avail = 2400 }
+            if (!s.started && avail >= 1920) s.started = true
+            if (s.started && avail < n) s.started = false
+            var e = 0f
+            if (s.started) {
+                var r = s.rd
+                for (i in 0 until n) { val v = s.ring[(r and MASK.toLong()).toInt()]; s.tmp[i] = v; e += v * v; r++ }
+                s.rd = r
+                s.rms = sqrt(e / n)
+            } else { java.util.Arrays.fill(s.tmp, 0, n, 0f); s.rms = 0f }
+            s.level = max(s.rms * 4f, s.level * 0.9f).coerceAtMost(1f)
+            maxRms = max(maxRms, s.rms)
+        }
+        for (s in map.values) {
+            var target = if (s.muted) 0f else s.gainPct / 100f
+            if (autoMix && maxRms > 0.01f && s.rms < 0.25f * maxRms) target *= 0.3f
+            s.curGain += (target - s.curGain) * 0.2f
+            val g = s.curGain
+            for (i in 0 until n) mix[i] += s.tmp[i] * g
+        }
+        for (i in 0 until n) out[i] = (softLimit(out[i] / 32768f + mix[i]) * 32767f).toInt().coerceIn(-32768, 32767).toShort()
+    }
+
+    /** Called about 4 times a second: tells every guest what is playing, so lyrics follow on their phones. */
+    fun pushState(info: PlayerBridge.Info?, lyrics: String) {
+        if (map.isEmpty()) { refresh(); return }
+        val title = info?.title ?: ""
+        if (title != curTitle || lyrics != curLyrics) {
+            curTitle = title; curLyrics = lyrics
+            val j = JSONObject().put("t", "lyrics").put("title", title).put("text", lyrics)
+            for (s in map.values) send(s, j)
+        }
+        val st = JSONObject().put("t", "state").put("title", title).put("artist", info?.artist ?: "")
+            .put("pos", info?.posMs ?: 0L).put("playing", info?.playing ?: false)
+        for (s in map.values) send(s, st)
+        refresh()
+    }
+
+    fun message(text: String) { val j = JSONObject().put("t", "msg").put("text", text); for (s in map.values) send(s, j) }
+    fun setGain(id: Int, pct: Int) { map[id]?.gainPct = pct; refresh() }
+    fun setMuted(id: Int, m: Boolean) {
+        map[id]?.let { it.muted = m; send(it, JSONObject().put("t", "mute").put("on", m)) }
+        refresh()
+    }
+    fun kick(id: Int) { map[id]?.let { runCatching { it.out.close() } } }
+}
+
+/** A guest phone: sends its microphone to the host and shows the host's lyrics. */
+object GroupGuest {
+    val status = MutableStateFlow("idle")       // idle, connecting, connected, denied, lost
+    val title = MutableStateFlow("")
+    val artist = MutableStateFlow("")
+    val playing = MutableStateFlow(false)
+    val lyrics = MutableStateFlow("")
+    val hostMsg = MutableStateFlow("")
+    val hostMuted = MutableStateFlow(false)
+    @Volatile private var posMs = 0L
+    @Volatile private var posAt = 0L
+    @Volatile private var sock: Socket? = null
+    @Volatile private var writer: BufferedWriter? = null
+    @Volatile private var udp: DatagramSocket? = null
+    @Volatile private var hostAddr: InetAddress? = null
+    @Volatile private var udpPort = GroupHost.UDP_PORT
+    @Volatile private var myId = 0
+    private var seq = 0
+    private val pkt = ByteArray(5 + 480)
+
+    fun position(): Long = if (playing.value) posMs + (System.currentTimeMillis() - posAt) else posMs
+
+    fun connect(host: String, name: String, pin: String, onConnected: () -> Unit) {
+        if (status.value == "connecting" || status.value == "connected") return
+        status.value = "connecting"
+        Thread {
+            try {
+                val s = Socket(); s.connect(InetSocketAddress(host, GroupHost.TCP_PORT), 6000); s.tcpNoDelay = true
+                sock = s
+                val rd = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
+                val wr = BufferedWriter(OutputStreamWriter(s.getOutputStream(), Charsets.UTF_8))
+                writer = wr
+                wr.write(JSONObject().put("t", "hello").put("name", name).put("pin", pin).toString() + "\n"); wr.flush()
+                val first = JSONObject(rd.readLine() ?: throw Exception("closed"))
+                if (first.optString("t") != "welcome") { status.value = "denied"; s.close(); return@Thread }
+                myId = first.optInt("id"); udpPort = first.optInt("udp", GroupHost.UDP_PORT)
+                hostAddr = InetAddress.getByName(host); udp = DatagramSocket()
+                status.value = "connected"
+                onConnected()
+                while (true) {
+                    val j = JSONObject(rd.readLine() ?: break)
+                    when (j.optString("t")) {
+                        "state" -> {
+                            title.value = j.optString("title"); artist.value = j.optString("artist")
+                            posMs = j.optLong("pos"); posAt = System.currentTimeMillis(); playing.value = j.optBoolean("playing")
+                        }
+                        "lyrics" -> lyrics.value = j.optString("text")
+                        "msg" -> hostMsg.value = j.optString("text")
+                        "mute" -> hostMuted.value = j.optBoolean("on")
+                    }
+                }
+                if (status.value == "connected") status.value = "lost"
+            } catch (e: Exception) {
+                if (status.value != "denied") status.value = if (status.value == "connected") "lost" else "idle"
+            } finally { closeAll() }
+        }.start()
+    }
+
+    private fun closeAll() {
+        runCatching { sock?.close() }; runCatching { udp?.close() }
+        sock = null; udp = null; writer = null
+    }
+
+    fun disconnect() { status.value = "idle"; closeAll(); lyrics.value = ""; title.value = "" }
+
+    fun sendRequest(song: String) {
+        val w = writer ?: return
+        Thread { try { synchronized(w) { w.write(JSONObject().put("t", "request").put("song", song).toString() + "\n"); w.flush() } } catch (e: Exception) { } }.start()
+    }
+
+    /** 480 samples (10 ms at 48 kHz). */
+    fun sendAudio(frame: ShortArray) {
+        val u = udp ?: return
+        val a = hostAddr ?: return
+        pkt[0] = 'T'.code.toByte(); pkt[1] = 'M'.code.toByte(); pkt[2] = myId.toByte()
+        pkt[3] = (seq shr 8).toByte(); pkt[4] = seq.toByte(); seq = (seq + 1) and 0xFFFF
+        for (i in 0 until 480) pkt[5 + i] = Ulaw.enc(frame[i].toInt())
+        try { u.send(DatagramPacket(pkt, pkt.size, a, udpPort)) } catch (e: Exception) { }
+    }
+}
+
+/** Finds hosts on the same Wi-Fi / hotspot (no internet needed). */
+class HostFinder(private val ctx: Context, private val onList: (List<Pair<String, String>>) -> Unit) {
+    private val found = ConcurrentHashMap<String, String>()
+    private val nsd = ctx.getSystemService(Context.NSD_SERVICE) as NsdManager
+    private val main = Handler(Looper.getMainLooper())
+    private val listener = object : NsdManager.DiscoveryListener {
+        override fun onStartDiscoveryFailed(t: String, e: Int) {}
+        override fun onStopDiscoveryFailed(t: String, e: Int) {}
+        override fun onDiscoveryStarted(t: String) {}
+        override fun onDiscoveryStopped(t: String) {}
+        override fun onServiceFound(i: NsdServiceInfo) {
+            @Suppress("DEPRECATION")
+            nsd.resolveService(i, object : NsdManager.ResolveListener {
+                override fun onResolveFailed(s: NsdServiceInfo, e: Int) {}
+                override fun onServiceResolved(s: NsdServiceInfo) {
+                    val ip = s.host?.hostAddress ?: return
+                    found[s.serviceName] = ip
+                    main.post { onList(found.entries.map { it.key to it.value }) }
+                }
+            })
+        }
+        override fun onServiceLost(i: NsdServiceInfo) { found.remove(i.serviceName); main.post { onList(found.entries.map { it.key to it.value }) } }
+    }
+    fun start() { try { nsd.discoverServices("_tripmic._tcp.", NsdManager.PROTOCOL_DNS_SD, listener) } catch (e: Exception) { } }
+    fun stop() { runCatching { nsd.stopServiceDiscovery(listener) } }
+}

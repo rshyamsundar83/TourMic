@@ -66,12 +66,16 @@ fun SettingsTab(requestPerms: () -> Unit) {
             Choice(cfg.loudness, listOf(0 to T("Off", "இல்லை"), 1 to T("Medium", "நடுத்தரம்"), 2 to T("High", "அதிகம்"), 3 to T("Max", "மிக அதிகம்"))) { v -> up { it.copy(loudness = v) } }
             SliderRow(T("Mic volume", "மைக் ஒலியளவு"), cfg.micGainPct, 20..1000, "%") { v -> up { it.copy(micGainPct = v) } }
             SwitchRow(T("Clear voice (speech boost)", "தெளிவான குரல்"), cfg.clarity) { v -> up { it.copy(clarity = v) } }
-            Text(T("Background noise reduction (adds about 11 ms)", "பின்னணி இரைச்சல் குறைப்பு (சுமார் 11 ms தாமதம்)"))
+            if (RnNoise.available) SwitchRow(T("AI noise remover (best quality, +10 ms)", "AI இரைச்சல் நீக்கி (சிறந்த தரம், +10 ms)"), cfg.aiNoise) { v -> up { it.copy(aiNoise = v) } }
+            SwitchRow(T("Echo canceller (experimental, +11 ms)", "எதிரொலி நீக்கி (சோதனை, +11 ms)"), cfg.aec) { v -> up { it.copy(aec = v) } }
+            Text(T("Background noise reduction (used when AI noise remover is off)", "பின்னணி இரைச்சல் குறைப்பு (AI நீக்கி அணைந்திருக்கும்போது)"))
             Choice(cfg.noiseRed, listOf(0 to T("Off", "இல்லை"), 1 to T("Medium", "நடுத்தரம்"), 2 to T("Strong", "வலிமை"))) { v -> up { it.copy(noiseRed = v) } }
             SliderRow(T("Anti-howl shift (used with speakers)", "ஃபீட்பேக் தடுப்பு மாற்றம் (ஸ்பீக்கருடன்)"), cfg.antiHowlHz, 0..8, " Hz") { v -> up { it.copy(antiHowlHz = v) } }
             Text(T("Announcement loudness", "அறிவிப்பு ஒலி அளவு"))
             Choice(cfg.ttsLoud, listOf(0 to T("Normal", "சாதாரண"), 1 to T("Loud", "அதிகம்"), 2 to T("Max", "மிக அதிகம்"))) { v -> up { it.copy(ttsLoud = v) } }
         }
+        OutputSection()
+        RoomCheckSection()
         Section(T("Microphone", "மைக்"),
             T("Phone mic keeps music in high quality. A Bluetooth headset mic switches Android to call mode: thinner sound and more delay.",
                 "போன் மைக் இசையின் தரத்தைக் காக்கும். புளூடூத் ஹெட்செட் மைக் அழைப்பு முறைக்கு மாற்றும்: ஒலி மெலிந்து தாமதம் கூடும்.")) {
@@ -121,6 +125,16 @@ fun SettingsTab(requestPerms: () -> Unit) {
 
         Section(T("Lyrics", "பாடல் வரிகள்"), T("Needs internet. Found lyrics are saved on the phone, so next time they load offline.", "இணையம் தேவை. கிடைத்த வரிகள் போனில் சேமிக்கப்படும்; அடுத்த முறை இணையமின்றி வரும்.")) {
             SwitchRow(T("Find lyrics automatically when a song starts", "பாடல் தொடங்கும்போது வரிகளைத் தானாகத் தேடு"), cfg.autoFetch) { v -> up { it.copy(autoFetch = v) } }
+        }
+        Section(T("Extras", "கூடுதல்"), T("Language packs let Hindi, Telugu, Kannada and English be translated to Tamil without internet (about 30 MB each, one time, use Wi-Fi).",
+            "மொழித் தொகுப்புகள் இந்தி, தெலுங்கு, கன்னடம், ஆங்கிலத்தை இணையமின்றி தமிழுக்கு மொழிபெயர்க்க உதவும் (ஒவ்வொன்றும் ~30 MB, ஒருமுறை, Wi-Fi பயன்படுத்தவும்).")) {
+            Button(onClick = {
+                Toast.makeText(ctx, tr("Downloading language packs...", "மொழித் தொகுப்புகளை பதிவிறக்குகிறது..."), Toast.LENGTH_SHORT).show()
+                Translate.downloadPacks(listOf("hi", "te", "kn", "en")) { ok, total ->
+                    Toast.makeText(ctx, tr("Language packs ready: $ok / $total", "மொழித் தொகுப்புகள் தயார்: $ok / $total"), Toast.LENGTH_LONG).show()
+                }
+            }) { Text(T("Download language packs", "மொழித் தொகுப்புகளைப் பதிவிறக்கு")) }
+            SwitchRow(T("Headset button starts/stops the mic (takes over the media button)", "ஹெட்செட் பொத்தான் மைக்கைத் தொடங்கும்/நிறுத்தும் (மீடியா பொத்தானை எடுத்துக்கொள்ளும்)"), cfg.headsetKey) { v -> up { it.copy(headsetKey = v) } }
         }
         Section(T("Backup", "காப்புப்பிரதி"), T("Saves settings and phrases to one file. Lyrics are stored separately on the phone.", "அமைப்புகளும் சொற்றொடர்களும் ஒரே கோப்பில் சேமிக்கப்படும். வரிகள் போனில் தனியாக இருக்கும்.")) {
             Button(onClick = { exporter.launch("tripmic-backup.json") }) { Text(T("Save backup", "காப்புப்பிரதி சேமி")) }

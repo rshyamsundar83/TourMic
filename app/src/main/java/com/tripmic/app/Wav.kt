@@ -60,16 +60,29 @@ object Wav {
     }
 
     fun boostAndPlay(
-        p: Pcm, targetRms: Float, stopped: () -> Boolean,
+        p: Pcm, targetRms: Float, bassDb: Int, trebleDb: Int, reverbPct: Int, stopped: () -> Boolean,
         onTrack: (AudioTrack?) -> Unit, preferred: AudioDeviceInfo?,
     ) {
-        val n = p.data.size
-        if (n == 0) return
+        if (p.data.isEmpty()) return
+        // tone shaping and hall before the loudness step
+        val extra = if (reverbPct > 0) p.sr * 6 / 10 else 0
+        val n = p.data.size + extra
+        val lo = Biquad().also { it.peaking(p.sr, 120.0, 0.8, bassDb.toDouble()) }
+        val hi = Biquad().also { it.peaking(p.sr, 6000.0, 0.8, trebleDb.toDouble()) }
+        val rv = Reverb()
+        val f = FloatArray(n)
+        for (i in 0 until n) {
+            var x = if (i < p.data.size) p.data[i] / 32768f else 0f
+            if (bassDb != 0) x = lo.process(x)
+            if (trebleDb != 0) x = hi.process(x)
+            if (reverbPct > 0) x += rv.process(x) * reverbPct / 100f * 1.5f
+            f[i] = x
+        }
         var sum = 0.0
-        for (s in p.data) sum += s.toDouble() * s
-        val rms = sqrt(sum / n) / 32768.0
+        for (x in f) sum += x.toDouble() * x
+        val rms = sqrt(sum / n)
         val g = (targetRms / max(rms, 1e-4)).toFloat().coerceIn(1f, 10f)
-        val out = ShortArray(n) { (softLimit(p.data[it] / 32768f * g) * 32767f).toInt().coerceIn(-32768, 32767).toShort() }
+        val out = ShortArray(n) { (softLimit(f[it] * g) * 32767f).toInt().coerceIn(-32768, 32767).toShort() }
         val minBuf = AudioTrack.getMinBufferSize(p.sr, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val t = AudioTrack.Builder()
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)

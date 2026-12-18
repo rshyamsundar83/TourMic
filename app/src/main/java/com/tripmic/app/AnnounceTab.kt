@@ -119,6 +119,9 @@ fun AnnounceTab() {
         }
         OutlinedButton(onClick = { editing = -1 }, modifier = Modifier.fillMaxWidth()) { Text("＋ " + T("Add phrase", "சொற்றொடர் சேர்")) }
 
+        AnnounceVoiceCard()
+        TranslateSpeakCard()
+
         Expander(T("⏰ Timed reminders", "⏰ நேர நினைவூட்டல்கள்")) {
             OutlinedTextField(remText, { remText = it }, label = { Text(T("What to announce", "என்ன அறிவிக்க வேண்டும்")) }, modifier = Modifier.fillMaxWidth())
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -138,6 +141,8 @@ fun AnnounceTab() {
             }
             Text(T("Reminders work while the app's notification is showing.", "செயலியின் அறிவிப்பு தெரியும் வரை நினைவூட்டல்கள் வேலை செய்யும்."), style = MaterialTheme.typography.bodySmall)
         }
+
+        QuizCard()
 
         Expander(T("👥 Head count", "👥 எண்ணிக்கை")) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {

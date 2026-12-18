@@ -106,6 +106,7 @@ object Chime {
         })
     }
 
+    fun buzzer() { Thread { runCatching { playPcm(ShortArray(SR * 6 / 10) { val t = it / SR.toDouble(); (if (sin(2 * PI * 330 * t) > 0) 9000 else -9000).toShort() }) } }.start() }
     fun play() { Thread { runCatching { playBlocking() } }.start() }
     fun applause() { Thread { runCatching { applauseBlocking() } }.start() }
 }

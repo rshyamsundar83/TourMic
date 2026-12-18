@@ -8,6 +8,7 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -43,6 +44,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -75,7 +77,7 @@ object KSession {
 private fun toast(ctx: Context, s: String) = Toast.makeText(ctx, s, Toast.LENGTH_SHORT).show()
 
 @Composable
-private fun LyricLine(line: LrcLine, current: Boolean, sizeSp: Int) {
+internal fun LyricLine(line: LrcLine, current: Boolean, sizeSp: Int) {
     val t = line.text
     val (who, body) = when {
         t.startsWith("AB:") -> 'C' to t.drop(3).trim()
@@ -155,6 +157,20 @@ fun KaraokeTab() {
     }
 
     val lines = remember(text) { Lrc.parse(text) }
+    val srcLang = if (cfg.srcLang == "auto") remember(text) { Script.detect(text) } else cfg.srcLang
+    LaunchedEffect(Unit) { Translit.preload(ctx) }
+    var meanings by remember(title) { mutableStateOf(MeaningStore.load(ctx, title) ?: emptyList<String>()) }
+    var translating by remember { mutableStateOf(false) }
+    var wordCard by remember { mutableStateOf<String?>(null) }
+    val shown by produceState(initialValue = lines, lines, Triple(cfg.lyricView, srcLang, meanings)) {
+        value = withContext(Dispatchers.Default) {
+            when (cfg.lyricView) {
+                1 -> lines.map { LrcLine(it.t, tamilKeep(ctx, it.text, srcLang)) }
+                2 -> lines.mapIndexed { i, l -> LrcLine(l.t, meanings.getOrNull(i)?.takeIf { it.isNotBlank() } ?: l.text) }
+                else -> lines
+            }
+        }
+    }
     LaunchedEffect(lines) { KSession.hits = BooleanArray(lines.size) }
     val synced = lines.isNotEmpty() && lines[0].t >= 0
     val pos = (info?.posMs ?: 0L) + offset
@@ -237,6 +253,8 @@ fun KaraokeTab() {
         )
     }
 
+    wordCard?.let { WordCardDialog(it, srcLang) { wordCard = null } }
+
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         // ---- player ----
         Card(Modifier.fillMaxWidth()) {
@@ -270,7 +288,17 @@ fun KaraokeTab() {
                     Modifier.align(Alignment.Center).padding(16.dp), textAlign = TextAlign.Center)
             } else {
                 LazyColumn(state = ls, contentPadding = PaddingValues(16.dp)) {
-                    itemsIndexed(lines) { i, l -> LyricLine(l, i == idx, cfg.fontSp) }
+                    itemsIndexed(shown) { i, l ->
+                        Column(Modifier.fillMaxWidth().clickable { wordCard = lines.getOrNull(i)?.text }) {
+                            LyricLine(l, i == idx, cfg.fontSp)
+                            if (cfg.lyricView == 3) {
+                                meanings.getOrNull(i)?.takeIf { it.isNotBlank() }?.let { m ->
+                                    Text(m, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = (cfg.fontSp - 6).coerceAtLeast(12).sp,
+                                        textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+                                }
+                            }
+                        }
+                    }
                 }
             }
             val left = (lines.firstOrNull()?.t ?: -1L) - pos
@@ -298,6 +326,21 @@ fun KaraokeTab() {
                 ConfigRepo.update { c -> c.copy(favs = if (title in c.favs) c.favs - title else c.favs + title) }
             }) { Text(if (title in cfg.favs) "★" else "☆") }
         }
+        Text(T("Show lyrics as (tap any line for its meaning)", "வரிகளைக் காட்டு (பொருளுக்கு எந்த வரியையும் தொடவும்)"), style = MaterialTheme.typography.bodySmall)
+        Choice(cfg.lyricView, listOf(0 to T("Original", "மூலம்"), 1 to T("Tamil letters", "தமிழ் எழுத்தில்"), 2 to T("Tamil meaning", "தமிழ் பொருள்"), 3 to T("Both", "இரண்டும்"))) { v -> ConfigRepo.update { it.copy(lyricView = v) } }
+        if (cfg.lyricView >= 2 && lines.isNotEmpty() && title.isNotBlank()) {
+            Button(enabled = !translating, onClick = {
+                scope.launch {
+                    translating = true
+                    val acc = ArrayList<String>()
+                    meanings = emptyList()
+                    MeaningStore.translateAll(ctx, title, lines.map { it.text }, srcLang) { _, r -> acc.add(r); meanings = acc.toList() }
+                    translating = false
+                    if (acc.none { it.isNotBlank() }) toast(ctx, tr("Could not translate. Check internet or download language packs in Settings.", "மொழிபெயர்க்க முடியவில்லை. இணையம் அல்லது மொழித் தொகுப்பை சரிபார்க்கவும்."))
+                }
+            }) { Text(if (translating) T("Translating...", "மொழிபெயர்க்கிறது...") + " ${meanings.size}/${lines.size}" else "🌐 " + T("Translate lyrics to Tamil", "வரிகளை தமிழுக்கு மொழிபெயர்")) }
+        }
+        Choice(cfg.srcLang, listOf("auto" to T("Auto", "தானாக")) + Script.speakable) { v -> ConfigRepo.update { it.copy(srcLang = v) } }
         if (!synced && lines.isNotEmpty()) {
             SliderRow(T("Seconds per line (plain lyrics)", "ஒரு வரிக்கு விநாடிகள் (சாதாரண வரிகள்)"), cfg.secPerLine, 1..12, " s") { v -> ConfigRepo.update { it.copy(secPerLine = v) } }
         }
@@ -324,6 +367,10 @@ fun KaraokeTab() {
                 SliderRow(T("Reverb", "எதிரொலி விளைவு"), cfg.reverbPct, 0..100, "%") { v -> ConfigRepo.update { it.copy(reverbPct = v) } }
             }
         }
+
+        // ---- built-in player and word helper ----
+        BuiltInPlayerCard()
+        WordHelperCard { wordCard = it }
 
         // ---- singer queue ----
         Expander("🎤 " + T("Who sings next", "அடுத்து யார் பாடுவது")) {

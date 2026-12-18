@@ -9,35 +9,54 @@ import android.speech.tts.UtteranceProgressListener
 import java.io.File
 import java.util.Locale
 
+/** Languages the app can speak, picked automatically from the script of each part of the text. */
 object Script {
-    private fun isTamil(c: Char) = c.code in 0x0B80..0x0BFF
+    val speakable = listOf("ta" to "தமிழ்", "en" to "English", "hi" to "हिन्दी", "te" to "తెలుగు", "ml" to "മലയാളം", "kn" to "ಕನ್ನಡ")
 
-    /** Splits text into runs of Tamil / non-Tamil so each run is spoken with the right voice. */
-    fun split(text: String): List<Pair<String, Boolean>> {
-        val out = ArrayList<Pair<String, Boolean>>()
+    fun langOf(c: Char): String? = when (c.code) {
+        in 0x0B80..0x0BFF -> "ta"
+        in 0x0900..0x097F -> "hi"
+        in 0x0C00..0x0C7F -> "te"
+        in 0x0C80..0x0CFF -> "kn"
+        in 0x0D00..0x0D7F -> "ml"
+        else -> if (c.isLetter()) "en" else null
+    }
+
+    /** Main language of a text: the most common script, or "en". */
+    fun detect(text: String): String {
+        val counts = HashMap<String, Int>()
+        for (c in text) langOf(c)?.let { counts[it] = (counts[it] ?: 0) + 1 }
+        return counts.maxByOrNull { it.value }?.key ?: "en"
+    }
+
+    /** Splits text into runs (text, language tag) so each run is spoken with the right voice. */
+    fun split(text: String): List<Pair<String, String>> {
+        val out = ArrayList<Pair<String, String>>()
         val sb = StringBuilder()
-        var cur: Boolean? = null
+        var cur: String? = null
         for (c in text) {
-            val kind: Boolean? = if (isTamil(c)) true else if (c.isLetter()) false else null
-            if (kind != null && cur != null && kind != cur) {
+            val k = langOf(c)
+            if (k != null && cur != null && k != cur) {
                 if (sb.isNotBlank()) out.add(sb.toString().trim() to cur)
                 sb.clear()
             }
-            if (kind != null) cur = kind
+            if (k != null) cur = k
             sb.append(c)
         }
-        if (sb.isNotBlank()) out.add(sb.toString().trim() to (cur ?: false))
+        if (sb.isNotBlank()) out.add(sb.toString().trim() to (cur ?: "en"))
         return out
     }
+
+    fun locale(tag: String): Locale = if (tag == "en") Locale("en", "IN") else Locale(tag, "IN")
 }
 
-/** Offline-capable text-to-speech: Tamil/English switching, repeat, gap, and a loudness boost. */
+/** Offline-capable text-to-speech: 6 languages, repeat, gap, pitch, voice choice, and a loudness/tone boost. */
 class Speaker(
     private val ctx: Context,
     private val handler: Handler,
     private val onBusy: (Boolean) -> Unit,
 ) {
-    private class Job(val segs: List<Pair<String, Boolean>>, var left: Int, val gapMs: Long, val rate: Float)
+    private class Job(val segs: List<Pair<String, String>>, var left: Int, val gapMs: Long, val rate: Float)
 
     private var tts: TextToSpeech? = null
     private var ready = false
@@ -109,19 +128,31 @@ class Speaker(
         speakSeg(j)
     }
 
+    private fun preferredVoice(lang: String): String =
+        ConfigRepo.config.value.ttsVoices.split(";").firstOrNull { it.startsWith("$lang=") }?.substringAfter("=") ?: ""
+
     private fun speakSeg(j: Job) {
         val t = tts ?: return
-        val (text, ta) = j.segs[idx]
-        val loc = if (ta) Locale("ta", "IN") else Locale("en", "IN")
-        val r = t.setLanguage(loc)
-        if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
-            if (ta) MicState.message.value = tr("Tamil voice is not installed (see Setup)", "தமிழ் குரல் நிறுவப்படவில்லை (தொடக்க அமைப்பைப் பார்க்கவும்)")
-            else t.setLanguage(Locale.ENGLISH)
+        val (text, lang) = j.segs[idx]
+        val cfg = ConfigRepo.config.value
+        var ok = false
+        val pv = preferredVoice(lang)
+        if (pv.isNotEmpty()) {
+            val v = try { t.voices?.firstOrNull { it.name == pv } } catch (e: Exception) { null }
+            if (v != null) { ok = t.setVoice(v) == TextToSpeech.SUCCESS }
+        }
+        if (!ok) {
+            val r = t.setLanguage(Script.locale(lang))
+            if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
+                MicState.message.value = tr("Voice for this language is not installed (see Setup)", "இந்த மொழிக்கான குரல் நிறுவப்படவில்லை (தொடக்க அமைப்பைப் பார்க்கவும்)")
+                if (lang == "en") t.setLanguage(Locale.ENGLISH)
+            }
         }
         t.setSpeechRate(j.rate)
+        t.setPitch(cfg.ttsPitch / 100f)
         val my = ++gen
         curId = "u$my"
-        // render to a file first so we can make it loud and even, then play it ourselves
+        // render to a file first so we can make it loud and shape the tone, then play it ourselves
         val f = File(ctx.cacheDir, "tts_$my.wav")
         curFile = f
         viaFile = t.synthesizeToFile(text, null, f, curId) == TextToSpeech.SUCCESS
@@ -134,11 +165,12 @@ class Speaker(
         val f = curFile ?: run { segDone(id); return }
         val my = gen
         Thread {
+            val cfg = ConfigRepo.config.value
             val pcm = Wav.read(f)
-            val target = when (ConfigRepo.config.value.ttsLoud) { 0 -> 0.12f; 1 -> 0.2f; else -> 0.3f }
+            val target = when (cfg.ttsLoud) { 0 -> 0.12f; 1 -> 0.2f; else -> 0.3f }
             if (pcm != null) {
-                val pref = if (ConfigRepo.config.value.keepBt) AudioRoute.bluetoothOutWhenWired(ctx) else null
-                Wav.boostAndPlay(pcm, target, { gen != my }, { playing = it }, pref)
+                val pref = AudioRoute.outputFor(ctx, cfg.annOut, cfg.keepBt)
+                Wav.boostAndPlay(pcm, target, cfg.ttsBass, cfg.ttsTreble, cfg.ttsReverb, { gen != my }, { playing = it }, pref)
             }
             f.delete()
             handler.post { segDone(id) }
@@ -157,22 +189,22 @@ class Speaker(
     }
 }
 
-/** Checks whether offline Tamil / English voices are installed. */
+data class VoiceInfo(val name: String, val lang: String, val tag: String, val offline: Boolean)
+
 object VoiceCheck {
-    fun check(ctx: Context, done: (tamil: Boolean, english: Boolean) -> Unit) {
+    /** Which of the languages have an offline voice installed, plus every installed voice. */
+    fun check(ctx: Context, done: (Map<String, Boolean>, List<VoiceInfo>) -> Unit) {
         var t: TextToSpeech? = null
         t = TextToSpeech(ctx) { status ->
             val e = t
             if (status != TextToSpeech.SUCCESS || e == null) {
-                done(false, false)
+                done(emptyMap(), emptyList())
             } else {
-                fun ok(lang: String): Boolean = try {
-                    e.voices?.any { it.locale.language == lang && !it.isNetworkConnectionRequired } == true
-                } catch (x: Exception) { false }
-                val ta = ok("ta")
-                val en = ok("en")
+                val list = try {
+                    e.voices?.map { VoiceInfo(it.name, it.locale.language, it.locale.toLanguageTag(), !it.isNetworkConnectionRequired) } ?: emptyList()
+                } catch (x: Exception) { emptyList() }
                 e.shutdown()
-                done(ta, en)
+                done(Script.speakable.associate { (l, _) -> l to list.any { it.lang == l && it.offline } }, list)
             }
         }
     }

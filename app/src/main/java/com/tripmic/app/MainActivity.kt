@@ -14,7 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
+import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
@@ -29,6 +29,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 
 class MainActivity : ComponentActivity() {
     private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -79,16 +80,17 @@ fun Root(requestPerms: () -> Unit) {
 @Composable
 fun App(requestPerms: () -> Unit) {
     var tab by remember { mutableIntStateOf(0) }
-    val titles = listOf(T("Mic", "மைக்"), T("Announce", "அறிவிப்பு"), T("Karaoke", "கரோக்கி"), T("Settings", "அமைப்புகள்"))
+    val titles = listOf(T("Mic", "மைக்"), T("Announce", "அறிவிப்பு"), T("Karaoke", "கரோக்கி"), T("Group", "குழு"), T("Settings", "அமைப்புகள்"))
     Scaffold { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
-            TabRow(selectedTabIndex = tab) {
+            ScrollableTabRow(selectedTabIndex = tab, edgePadding = 0.dp) {
                 titles.forEachIndexed { i, t -> Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t) }) }
             }
             when (tab) {
                 0 -> MicTab()
                 1 -> AnnounceTab()
                 2 -> KaraokeTab()
+                3 -> GroupTab()
                 else -> SettingsTab(requestPerms)
             }
         }

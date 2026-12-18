@@ -49,9 +49,9 @@ fun SetupScreen(requestPerms: () -> Unit) {
     val live by MicState.running.collectAsState()
     val level by MicState.level.collectAsState()
     var tick by remember { mutableIntStateOf(0) }
-    var voices by remember { mutableStateOf<Pair<Boolean, Boolean>?>(null) }
+    var voices by remember { mutableStateOf<Map<String, Boolean>?>(null) }
     LaunchedEffect(Unit) { while (true) { tick++; delay(1000) } }
-    LaunchedEffect(Unit) { VoiceCheck.check(ctx) { ta, en -> voices = ta to en } }
+    LaunchedEffect(Unit) { VoiceCheck.check(ctx) { m, _ -> voices = m } }
     val micOk = remember(tick) { hasMic(ctx) }
     val listenerOk = remember(tick) { PlayerBridge.enabled(ctx) }
     fun open(i: Intent) { try { ctx.startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (e: Exception) { } }
@@ -75,7 +75,7 @@ fun SetupScreen(requestPerms: () -> Unit) {
         val v = voices
         Step(4, T("Offline voices", "இணையமில்லா குரல்கள்"),
             if (v == null) T("Checking...", "சரிபார்க்கிறது...")
-            else "${mark(v.first)} " + T("Tamil", "தமிழ்") + "   ${mark(v.second)} " + T("English", "ஆங்கிலம்")) {
+            else Script.speakable.joinToString("   ") { (l, n) -> mark(v[l] == true) + " " + n }) {
             Text(T("Install the voice data once, then announcements work without internet.", "குரல் தரவை ஒருமுறை நிறுவினால், இணையம் இல்லாமலும் அறிவிப்புகள் வேலை செய்யும்."),
                 style = MaterialTheme.typography.bodySmall)
             OutlinedButton(onClick = { open(Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA)) }) { Text(T("Install voice data", "குரல் தரவை நிறுவு")) }

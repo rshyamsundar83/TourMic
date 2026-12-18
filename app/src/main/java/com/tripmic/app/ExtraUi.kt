@@ -1,0 +1,449 @@
+package com.tripmic.app
+
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+
+private val prefixRe = Regex("^(AB:|A:|B:)\\s*")
+
+/** Tamil letters for a lyric line; keeps the duet marker (A: / B:). */
+fun tamilKeep(ctx: Context, text: String, lang: String): String {
+    val m = prefixRe.find(text)
+    val pre = m?.value ?: ""
+    return pre + Translit.toTamil(ctx, text.removePrefix(pre), lang)
+}
+
+private fun toast(ctx: Context, s: String) = Toast.makeText(ctx, s, Toast.LENGTH_SHORT).show()
+
+private fun setVoice(lang: String, name: String) = ConfigRepo.update { c ->
+    val m = c.ttsVoices.split(";").filter { it.isNotBlank() && !it.startsWith("$lang=") }.toMutableList()
+    if (name.isNotEmpty()) m.add("$lang=$name")
+    c.copy(ttsVoices = m.joinToString(";"))
+}
+
+private val sample = mapOf(
+    "ta" to "இது ஒரு சோதனை அறிவிப்பு", "en" to "This is a test announcement", "hi" to "यह एक परीक्षण घोषणा है",
+    "te" to "ఇది ఒక పరీక్ష ప్రకటన", "ml" to "ഇതൊരു പരീക്ഷണ അറിയിപ്പാണ്", "kn" to "ಇದು ಒಂದು ಪರೀಕ್ಷಾ ಪ್ರಕಟಣೆ",
+)
+
+private class Preset(val en: String, val ta: String, val pitch: Int, val bass: Int, val treble: Int, val rev: Int)
+private val presets = listOf(
+    Preset("Normal", "சாதாரண", 100, 0, 0, 0), Preset("Announcer", "அறிவிப்பாளர்", 90, 4, 1, 10),
+    Preset("Bright", "பிரகாசம்", 110, -1, 4, 0), Preset("Radio", "ரேடியோ", 100, -3, 5, 0), Preset("Hall", "அரங்கம்", 100, 0, 0, 45),
+)
+
+// ---------------------------------------------------------------- Announce tab extras
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun AnnounceVoiceCard() {
+    val ctx = LocalContext.current
+    val cfg by ConfigRepo.config.collectAsState()
+    var voices by remember { mutableStateOf<List<VoiceInfo>>(emptyList()) }
+    var pickLang by remember { mutableStateOf("ta") }
+    LaunchedEffect(Unit) { VoiceCheck.check(ctx) { _, list -> voices = list } }
+    Expander("🎚 " + T("Announcement voice", "அறிவிப்பு குரல்")) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            presets.forEach { p ->
+                OutlinedButton(onClick = { ConfigRepo.update { it.copy(ttsPitch = p.pitch, ttsBass = p.bass, ttsTreble = p.treble, ttsReverb = p.rev) } }) { Text(T(p.en, p.ta)) }
+            }
+        }
+        SliderRow(T("Pitch (voice height)", "குரல் உயரம்"), cfg.ttsPitch, 50..200, "%") { v -> ConfigRepo.update { it.copy(ttsPitch = v) } }
+        SliderRow(T("Speaking speed", "பேசும் வேகம்"), cfg.ttsRatePct, 50..200, "%") { v -> ConfigRepo.update { it.copy(ttsRatePct = v) } }
+        SliderRow(T("Bass", "பேஸ்"), cfg.ttsBass, -6..9, " dB") { v -> ConfigRepo.update { it.copy(ttsBass = v) } }
+        SliderRow(T("Treble", "ட்ரெபிள்"), cfg.ttsTreble, -6..9, " dB") { v -> ConfigRepo.update { it.copy(ttsTreble = v) } }
+        SliderRow(T("Hall / echo", "அரங்க எதிரொலி"), cfg.ttsReverb, 0..100, "%") { v -> ConfigRepo.update { it.copy(ttsReverb = v) } }
+        Text(T("Loudness", "ஒலி அளவு"))
+        Choice(cfg.ttsLoud, listOf(0 to T("Normal", "சாதாரண"), 1 to T("Loud", "அதிகம்"), 2 to T("Max", "மிக அதிகம்"))) { v -> ConfigRepo.update { it.copy(ttsLoud = v) } }
+        Text(T("Voice for each language", "ஒவ்வொரு மொழிக்கும் குரல்"), fontWeight = FontWeight.Bold)
+        Choice(pickLang, Script.speakable) { pickLang = it }
+        val cur = cfg.ttsVoices.split(";").firstOrNull { it.startsWith("$pickLang=") }?.substringAfter("=") ?: ""
+        val mine = voices.filter { it.lang == pickLang }
+        if (mine.isEmpty()) Text(T("No voice installed for this language. Install voice data in Settings > Run setup again.", "இந்த மொழிக்கு குரல் இல்லை. தொடக்க அமைப்பில் குரல் தரவை நிறுவவும்."), style = MaterialTheme.typography.bodySmall)
+        TextButton(onClick = { setVoice(pickLang, "") }) { Text(T("Phone default", "போன் இயல்புநிலை") + if (cur.isEmpty()) "  ✓" else "") }
+        mine.take(14).forEach { v ->
+            TextButton(onClick = { setVoice(pickLang, v.name) }) {
+                Text(v.name + (if (v.offline) "  (offline)" else "  (online)") + if (cur == v.name) "  ✓" else "")
+            }
+        }
+        Button(onClick = { MicService.send(ctx, MicService.ACTION_SPEAK, text = sample[pickLang] ?: "Test", repeat = 1) }) { Text("🔊 " + T("Test this voice", "இந்த குரலைச் சோதி")) }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun TranslateSpeakCard() {
+    val ctx = LocalContext.current
+    var text by remember { mutableStateOf("") }
+    var target by remember { mutableStateOf("ta") }
+    var result by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    Expander("🌐 " + T("Translate and speak", "மொழிபெயர்த்துப் பேசு")) {
+        OutlinedTextField(text, { text = it }, label = { Text(T("Type in any language", "எந்த மொழியிலும் எழுதுங்கள்")) }, minLines = 2, modifier = Modifier.fillMaxWidth())
+        Text(T("Translate into", "மொழிபெயர்க்க"))
+        Choice(target, Script.speakable) { target = it }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(enabled = text.isNotBlank() && !busy, onClick = {
+                busy = true
+                Translate.translate(text, Script.detect(text), target) { r ->
+                    busy = false; result = r ?: ""
+                    if (r == null) toast(ctx, tr("Could not translate. Check internet or download language packs in Settings.", "மொழிபெயர்க்க முடியவில்லை. இணையம் அல்லது மொழித் தொகுப்பை சரிபார்க்கவும்."))
+                }
+            }) { Text(if (busy) T("Working...", "செய்கிறது...") else T("Translate", "மொழிபெயர்")) }
+            Button(enabled = result.isNotBlank(), onClick = { MicService.send(ctx, MicService.ACTION_SPEAK, text = result) }) { Text("🔊 " + T("Speak", "பேசு")) }
+        }
+        if (result.isNotBlank()) Text(result, fontSize = 18.sp)
+        Text(T("English, Hindi, Telugu, Kannada and Tamil work offline after a one-time language-pack download (Settings). Malayalam needs internet.",
+            "ஆங்கிலம், இந்தி, தெலுங்கு, கன்னடம், தமிழ் ஆகியவை மொழித் தொகுப்பை ஒருமுறை பதிவிறக்கிய பின் இணையமின்றி வேலை செய்யும் (அமைப்புகள்). மலையாளத்துக்கு இணையம் தேவை."),
+            style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+fun QuizCard() {
+    val ctx = LocalContext.current
+    val names = remember { mutableStateListOf("Team A", "Team B") }
+    val scores = remember { mutableStateListOf(0, 0) }
+    var secs by remember { mutableIntStateOf(30) }
+    var left by remember { mutableIntStateOf(0) }
+    var running by remember { mutableStateOf(false) }
+    LaunchedEffect(running) {
+        if (running) {
+            left = secs
+            while (left > 0) { delay(1000); left-- }
+            running = false
+            Chime.buzzer()
+            MicService.send(ctx, MicService.ACTION_SPEAK, text = tr("Time is up", "நேரம் முடிந்தது"), repeat = 1)
+        }
+    }
+    Expander("🎯 " + T("Quiz and games", "வினாடி வினா மற்றும் விளையாட்டு")) {
+        names.forEachIndexed { i, n ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(n, { names[i] = it }, singleLine = true, modifier = Modifier.weight(1f))
+                TextButton(onClick = { scores[i] = scores[i] - 1 }) { Text("−") }
+                Text("${scores[i]}", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                TextButton(onClick = { scores[i] = scores[i] + 1 }) { Text("+") }
+                TextButton(onClick = {
+                    Chime.buzzer()
+                    MicService.send(ctx, MicService.ACTION_SPEAK, text = names[i] + tr(" buzzed", " பதில் சொல்ல தயார்"), repeat = 1)
+                }) { Text("🔔") }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (names.size < 6) OutlinedButton(onClick = { names.add("Team ${'A' + names.size}"); scores.add(0) }) { Text("＋ " + T("Team", "குழு")) }
+            OutlinedButton(onClick = { for (i in scores.indices) scores[i] = 0 }) { Text(T("Reset scores", "மதிப்பெண் மீட்டமை")) }
+        }
+        SliderRow(T("Timer", "நேரம்"), secs, 5..120, " s") { secs = it }
+        Button(onClick = { running = !running }) {
+            Text(if (running) "⏹ $left s" else "⏱ " + T("Start timer", "நேரம் தொடங்கு"))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Settings extras
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun OutputSection() {
+    val ctx = LocalContext.current
+    val cfg by ConfigRepo.config.collectAsState()
+    var tick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) { while (true) { tick++; delay(2000) } }
+    val outs = remember(tick) { AudioRoute.listOutputs(ctx) }
+    fun options(current: String, auto: String): List<Pair<String, String>> =
+        listOf("" to auto) + outs.map { it.key to it.label } +
+            (if (current.isNotEmpty() && outs.none { it.key == current }) listOf(current to (current.split("|").getOrNull(1) ?: current) + " (" + tr("not connected", "இணைக்கப்படவில்லை") + ")") else emptyList())
+    Section(T("Output devices", "வெளியீட்டு சாதனங்கள்"),
+        T("Choose where your voice and announcements are played. Many phones keep only one Bluetooth device active at a time, so a second Bluetooth device may not appear until you switch to it in Android's output panel.",
+            "உங்கள் குரலும் அறிவிப்புகளும் எங்கு ஒலிக்க வேண்டும் என்பதைத் தேர்வு செய்யுங்கள். பல போன்களில் ஒரே நேரத்தில் ஒரு புளூடூத் சாதனம் மட்டுமே செயலில் இருக்கும்; இரண்டாவது சாதனம் Android வெளியீட்டுப் பலகையில் மாற்றிய பின்னரே தெரியலாம்.")) {
+        Text(T("Live voice goes to", "நேரடி குரல் செல்லும் இடம்"), fontWeight = FontWeight.Bold)
+        Choice(cfg.voiceOut, options(cfg.voiceOut, T("Automatic", "தானாக"))) { v -> ConfigRepo.update { it.copy(voiceOut = v) } }
+        Text(T("Announcements go to", "அறிவிப்புகள் செல்லும் இடம்"), fontWeight = FontWeight.Bold)
+        Choice(cfg.annOut, options(cfg.annOut, T("Automatic", "தானாக"))) { v -> ConfigRepo.update { it.copy(annOut = v) } }
+        Text(T("Hear myself on (optional second output)", "என்னைக் கேட்க (விருப்ப இரண்டாம் வெளியீடு)"), fontWeight = FontWeight.Bold)
+        Choice(cfg.monitorOut, options(cfg.monitorOut, T("Off", "இல்லை"))) { v -> ConfigRepo.update { it.copy(monitorOut = v) } }
+        if (cfg.monitorOut.isNotEmpty()) SliderRow(T("Monitor volume", "மானிட்டர் ஒலி"), cfg.monitorVol, 10..100, "%") { v -> ConfigRepo.update { it.copy(monitorVol = v) } }
+        OutlinedButton(onClick = {
+            try {
+                val i = if (Build.VERSION.SDK_INT >= 29) Intent(Settings.Panel.ACTION_VOLUME) else Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+                ctx.startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (e: Exception) { }
+        }) { Text("🔀 " + T("Open Android output switcher", "Android வெளியீட்டு மாற்றியைத் திற")) }
+        Text(T("Changes apply the next time the mic starts.", "மாற்றங்கள் அடுத்த முறை மைக் தொடங்கும்போது செயல்படும்."), style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+fun RoomCheckSection() {
+    val ctx = LocalContext.current
+    val cfg by ConfigRepo.config.collectAsState()
+    val calibrating by MicState.calibrating.collectAsState()
+    val prog by MicState.calibProgress.collectAsState()
+    val msg by MicState.message.collectAsState()
+    Section(T("Room check (stops howling before it starts)", "அறை சோதனை (சீழ்க்கை ஒலியை முன்பே தடுக்கும்)"),
+        T("Put the speaker where it will be used, set a normal volume, stay quiet for 25 seconds. The app slowly raises the mic, learns which sounds make your room howl and filters them, and sets a safe maximum.",
+            "ஸ்பீக்கரை பயன்படுத்தும் இடத்தில் வைத்து, சாதாரண ஒலியில், 25 விநாடி அமைதியாக இருங்கள். ஆப் மைக்கை மெதுவாக உயர்த்தி, உங்கள் அறையில் சீழ்க்கை ஒலி தரும் அதிர்வெண்களைக் கண்டறிந்து வடிகட்டி, பாதுகாப்பான அளவை அமைக்கும்.")) {
+        if (cfg.roomSafe > 0) Text("✅ " + T("Last check: safe gain x${cfg.roomSafe / 100f} on ${cfg.roomOut}", "கடைசி சோதனை: பாதுகாப்பான அளவு x${cfg.roomSafe / 100f} (${cfg.roomOut})"))
+        Button(enabled = !calibrating, onClick = { MicService.send(ctx, MicService.ACTION_CALIBRATE) }) {
+            Text("🎚 " + T("Start room check", "அறை சோதனையைத் தொடங்கு"))
+        }
+        if (calibrating) {
+            LinearProgressIndicator(progress = { prog }, modifier = Modifier.fillMaxWidth().height(10.dp))
+            Text(T("Stay quiet... a short whistle may be heard.", "அமைதியாக இருங்கள்... சிறிய சீழ்க்கை ஒலி கேட்கலாம்."))
+        }
+        msg?.let { if (!calibrating && it.contains("Room check") || it.contains("அறை சோதனை")) Text(it) }
+        if (cfg.roomSafe > 0) OutlinedButton(onClick = { ConfigRepo.update { it.copy(roomNotches = "", roomSafe = 0, roomOut = "") } }) { Text(T("Forget the room check", "அறை சோதனையை நீக்கு")) }
+    }
+}
+
+// ---------------------------------------------------------------- Lyrics helpers
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun WordCardDialog(text: String, lang: String, onDismiss: () -> Unit) {
+    val ctx = LocalContext.current
+    var meaning by remember(text) { mutableStateOf<String?>(null) }
+    val clean = remember(text) { MeaningStore.clean(text) }
+    val letters = remember(text, lang) { tamilKeep(ctx, clean, lang) }
+    val target = if (lang == "ta") "en" else "ta"
+    LaunchedEffect(text) { Translate.translate(clean, lang, target) { meaning = it ?: "" } }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(T("Word helper", "சொல் உதவி")) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(clean, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                if (lang != "ta") { Text(T("In Tamil letters", "தமிழ் எழுத்தில்"), style = MaterialTheme.typography.labelMedium); Text(letters, fontSize = 20.sp) }
+                Text(if (lang == "ta") T("In English", "ஆங்கிலத்தில்") else T("Meaning in Tamil", "தமிழ் பொருள்"), style = MaterialTheme.typography.labelMedium)
+                Text(when (meaning) { null -> T("Translating...", "மொழிபெயர்க்கிறது..."); "" -> T("Not available (needs internet or language pack)", "கிடைக்கவில்லை (இணையம் அல்லது மொழித் தொகுப்பு தேவை)"); else -> meaning!! }, fontSize = 20.sp)
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(T("Close", "மூடு")) } },
+        dismissButton = { TextButton(onClick = { MicService.send(ctx, MicService.ACTION_SPEAK, text = clean, repeat = 1) }) { Text("🔊") } },
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun WordHelperCard(onShow: (String) -> Unit) {
+    var q by remember { mutableStateOf("") }
+    Expander("🔤 " + T("Word helper (any word, any language)", "சொல் உதவி (எந்த சொல்லும், எந்த மொழியும்)")) {
+        OutlinedTextField(q, { q = it }, label = { Text(T("Type a word or line: food, खाना, ఆహారం...", "ஒரு சொல் அல்லது வரி: food, खाना, ఆహారం...")) }, modifier = Modifier.fillMaxWidth())
+        Button(enabled = q.isNotBlank(), onClick = { onShow(q.trim()) }) { Text(T("Show Tamil letters and meaning", "தமிழ் எழுத்தும் பொருளும் காட்டு")) }
+    }
+}
+
+// ---------------------------------------------------------------- Built-in player
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun BuiltInPlayerCard() {
+    val ctx = LocalContext.current
+    val songs by LocalPlayer.songs.collectAsState()
+    val idx by LocalPlayer.index.collectAsState()
+    val playing by LocalPlayer.playing.collectAsState()
+    val key by LocalPlayer.key.collectAsState()
+    val tempo by LocalPlayer.tempo.collectAsState()
+    val a by LocalPlayer.loopA.collectAsState()
+    val b by LocalPlayer.loopB.collectAsState()
+    val cfg by ConfigRepo.config.collectAsState()
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) LocalPlayer.add(ctx, uris)
+    }
+    Expander("🎵 " + T("My songs (built-in player: key, tempo, loop)", "என் பாடல்கள் (உள்ளமைந்த பிளேயர்: கீ, வேகம், லூப்)")) {
+        Button(onClick = { picker.launch(arrayOf("audio/*")) }) { Text("📂 " + T("Add songs from the phone", "போனிலிருந்து பாடல்களைச் சேர்")) }
+        songs.forEachIndexed { i, s ->
+            TextButton(onClick = { LocalPlayer.playIndex(ctx, i) }) { Text((if (i == idx) "▶ " else "") + s.title) }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            OutlinedButton(onClick = { LocalPlayer.prev(ctx) }) { Text("⏮") }
+            OutlinedButton(onClick = { LocalPlayer.seekBy(-10_000) }) { Text("-10s") }
+            Button(onClick = { LocalPlayer.toggle(ctx) }) { Text(if (playing) "⏸" else "▶") }
+            OutlinedButton(onClick = { LocalPlayer.seekBy(10_000) }) { Text("+10s") }
+            OutlinedButton(onClick = { LocalPlayer.next(ctx) }) { Text("⏭") }
+        }
+        SliderRow(T("Key (semitones, to suit your voice)", "கீ (உங்கள் குரலுக்கு ஏற்ப)"), key, -6..6, "") { LocalPlayer.setKey(it) }
+        SliderRow(T("Tempo", "வேகம்"), tempo, 60..140, "%") { LocalPlayer.setTempo(it) }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedButton(onClick = { LocalPlayer.markA() }) { Text("A") }
+            OutlinedButton(onClick = { LocalPlayer.markB() }) { Text("B") }
+            OutlinedButton(onClick = { LocalPlayer.clearLoop() }) { Text(T("Clear loop", "லூப் நீக்கு")) }
+            if (a >= 0) Text("A ${a / 1000}s" + if (b > a) "  B ${b / 1000}s" else "")
+        }
+        val outs = remember(songs.size) { AudioRoute.listOutputs(ctx) }
+        Text(T("Play the songs on", "பாடல்களை இதில் இயக்கு"))
+        Choice(cfg.voiceOut, listOf("" to T("Automatic", "தானாக")) + outs.map { it.key to it.label }) { v ->
+            ConfigRepo.update { it.copy(voiceOut = v) }; LocalPlayer.setOutput(ctx, v)
+        }
+        Text(T("Songs played here follow the same output as your voice, which keeps both on the Bluetooth speaker even when a wired mic is plugged in. Lyrics sync automatically.",
+            "இங்கே இயக்கும் பாடல்கள் உங்கள் குரலின் அதே வெளியீட்டில் ஒலிக்கும்; வயர் மைக் இணைத்தாலும் இரண்டும் புளூடூத் ஸ்பீக்கரிலேயே இருக்கும். வரிகள் தானாக ஒத்திசையும்."),
+            style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+// ---------------------------------------------------------------- Group tab
+
+@Composable
+private fun GuestLyrics() {
+    val cfg by ConfigRepo.config.collectAsState()
+    val text by GroupGuest.lyrics.collectAsState()
+    val title by GroupGuest.title.collectAsState()
+    val hostMsg by GroupGuest.hostMsg.collectAsState()
+    var pos by remember { mutableStateOf(0L) }
+    LaunchedEffect(Unit) { while (true) { pos = GroupGuest.position(); delay(100) } }
+    val lines = remember(text) { Lrc.parse(text) }
+    val synced = lines.isNotEmpty() && lines[0].t >= 0
+    val idx = when {
+        lines.isEmpty() -> -1
+        synced -> lines.indexOfLast { it.t <= pos }
+        else -> (pos / (cfg.secPerLine * 1000L)).toInt().coerceIn(0, lines.size - 1)
+    }
+    val ls = rememberLazyListState()
+    LaunchedEffect(idx) { if (idx >= 0) ls.animateScrollToItem((idx - 1).coerceAtLeast(0)) }
+    Text(if (title.isBlank()) T("Waiting for the host's song...", "ஹோஸ்டின் பாடலுக்காகக் காத்திருக்கிறது...") else title, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+    if (hostMsg.isNotBlank()) Text("📢 $hostMsg")
+    Box(Modifier.fillMaxWidth().height(320.dp).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.surfaceVariant)) {
+        if (lines.isEmpty()) Text(T("No lyrics for this song yet.", "இந்த பாடலுக்கு வரிகள் இல்லை."), Modifier.align(Alignment.Center).padding(16.dp), textAlign = TextAlign.Center)
+        else LazyColumn(state = ls, contentPadding = PaddingValues(16.dp)) { itemsIndexed(lines) { i, l -> LyricLine(l, i == idx, cfg.fontSp) } }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun GroupTab() {
+    val ctx = LocalContext.current
+    val cfg by ConfigRepo.config.collectAsState()
+    val hostRun by GroupHost.running.collectAsState()
+    val singers by GroupHost.singers.collectAsState()
+    val addr by GroupHost.address.collectAsState()
+    val status by GroupGuest.status.collectAsState()
+    val level by MicState.level.collectAsState()
+    val muted by MicState.muted.collectAsState()
+    val hostMuted by GroupGuest.hostMuted.collectAsState()
+    var pin by remember { mutableStateOf((1000..9999).random().toString()) }
+    var joinPin by remember { mutableStateOf("") }
+    var host by remember { mutableStateOf(cfg.lastHost) }
+    var found by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var request by remember { mutableStateOf("") }
+    DisposableEffect(Unit) {
+        val f = HostFinder(ctx) { found = it }
+        f.start()
+        onDispose { f.stop() }
+    }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(T("Sing together from several phones. One phone (the host) is connected to the speaker; everyone else joins over Wi-Fi. No internet needed.",
+            "பல போன்களிலிருந்து சேர்ந்து பாடுங்கள். ஒரு போன் (ஹோஸ்ட்) ஸ்பீக்கருடன் இணைந்திருக்கும்; மற்றவர்கள் Wi-Fi வழியாக சேருவார்கள். இணையம் தேவையில்லை."),
+            style = MaterialTheme.typography.bodySmall)
+
+        Expander("📡 " + T("Host: I have the speaker", "ஹோஸ்ட்: என்னிடம் ஸ்பீக்கர் உள்ளது"), initiallyOpen = true) {
+            if (!hostRun) {
+                Text(T("1. Turn on this phone's Wi-Fi hotspot (or use a shared Wi-Fi).  2. Connect this phone to the speaker.  3. Press Start and tell the others the PIN.",
+                    "1. இந்த போனின் Wi-Fi ஹாட்ஸ்பாட்டை இயக்குங்கள் (அல்லது பகிரப்பட்ட Wi-Fi).  2. போனை ஸ்பீக்கருடன் இணையுங்கள்.  3. தொடங்கு அழுத்தி PIN-ஐ மற்றவர்களுக்குச் சொல்லுங்கள்."),
+                    style = MaterialTheme.typography.bodySmall)
+                OutlinedTextField(pin, { pin = it.filter { c -> c.isDigit() }.take(6) }, label = { Text("PIN") }, singleLine = true)
+                Button(enabled = pin.length >= 4, onClick = { MicService.send(ctx, MicService.ACTION_HOST_START, pin = pin) }) { Text("▶ " + T("Start hosting", "ஹோஸ்டிங் தொடங்கு")) }
+            } else {
+                Text("📶 $addr", fontWeight = FontWeight.Bold)
+                SwitchRow(T("Auto-mix (quiet mics are lowered, less noise and howling)", "தானியங்கி கலவை (மெல்லிய மைக்குகள் குறைக்கப்படும்)"), cfg.autoMix) { v -> ConfigRepo.update { it.copy(autoMix = v) } }
+                if (singers.isEmpty()) Text(T("Waiting for singers to join...", "பாடகர்கள் சேரக் காத்திருக்கிறது..."))
+                singers.forEach { s ->
+                    Column {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("🎤 ${s.name}", Modifier.weight(1f), fontWeight = FontWeight.Bold)
+                            Switch(!s.muted, { on -> GroupHost.setMuted(s.id, !on) })
+                            TextButton(onClick = { GroupHost.kick(s.id) }) { Text("✕") }
+                        }
+                        LinearProgressIndicator(progress = { s.level }, modifier = Modifier.fillMaxWidth().height(6.dp))
+                        Slider(value = s.gainPct.toFloat(), onValueChange = { GroupHost.setGain(s.id, it.toInt()) }, valueRange = 0f..200f)
+                    }
+                }
+                Text(T("Song requests from guests appear in 'Who sings next' on the Karaoke tab.", "விருந்தினர்களின் பாடல் கோரிக்கைகள் கரோக்கி தாவலில் 'அடுத்து யார் பாடுவது' என்பதில் தெரியும்."), style = MaterialTheme.typography.bodySmall)
+                Button(onClick = { MicService.send(ctx, MicService.ACTION_HOST_STOP) }) { Text("⏹ " + T("Stop hosting", "ஹோஸ்டிங் நிறுத்து")) }
+            }
+        }
+
+        Expander("🎤 " + T("Join: I want to sing", "சேர்: நான் பாட விரும்புகிறேன்"), initiallyOpen = true) {
+            if (status == "idle" || status == "denied" || status == "lost") {
+                if (status == "denied") Text(T("Wrong PIN or the host refused.", "தவறான PIN அல்லது ஹோஸ்ட் மறுத்தது."), color = MaterialTheme.colorScheme.error)
+                if (status == "lost") Text(T("Connection lost.", "இணைப்பு துண்டிக்கப்பட்டது."), color = MaterialTheme.colorScheme.error)
+                OutlinedTextField(cfg.guestName, { v -> ConfigRepo.update { it.copy(guestName = v.take(24)) } }, label = { Text(T("Your name", "உங்கள் பெயர்")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(joinPin, { joinPin = it.filter { c -> c.isDigit() }.take(6) }, label = { Text("PIN") }, singleLine = true)
+                if (found.isNotEmpty()) Text(T("Found on this Wi-Fi:", "இந்த Wi-Fi-யில் கிடைத்தவை:"))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    found.forEach { (n, ip) -> OutlinedButton(onClick = { host = ip }) { Text("$n ($ip)") } }
+                }
+                OutlinedTextField(host, { host = it.trim() }, label = { Text(T("Host address (e.g. 192.168.43.1)", "ஹோஸ்ட் முகவரி (எ.கா. 192.168.43.1)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Button(enabled = host.isNotBlank() && joinPin.length >= 4, onClick = {
+                    ConfigRepo.update { it.copy(lastHost = host) }
+                    GroupGuest.status.value = "idle"
+                    MicService.send(ctx, MicService.ACTION_GUEST_JOIN, host = host, name = cfg.guestName.ifBlank { "Singer" }, pin = joinPin)
+                }) { Text(T("Connect", "இணை")) }
+            } else if (status == "connecting") {
+                Text(T("Connecting...", "இணைக்கிறது..."))
+            } else {
+                Text("✅ " + T("Connected. Sing into your phone: your voice is sent to the host's speaker.", "இணைக்கப்பட்டது. உங்கள் போனில் பாடுங்கள்: உங்கள் குரல் ஹோஸ்டின் ஸ்பீக்கருக்குச் செல்லும்."))
+                LinearProgressIndicator(progress = { level }, modifier = Modifier.fillMaxWidth().height(10.dp))
+                SwitchRow(T("Mute my mic", "என் மைக்கை மியூட் செய்"), muted) { MicState.muted.value = it }
+                if (hostMuted) Text(T("The host has muted you.", "ஹோஸ்ட் உங்களை மியூட் செய்துள்ளார்."), color = MaterialTheme.colorScheme.error)
+                SliderRow(T("Mic volume", "மைக் ஒலியளவு"), cfg.micGainPct, 20..1000, "%") { v -> ConfigRepo.update { it.copy(micGainPct = v) } }
+                GuestLyrics()
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(request, { request = it }, label = { Text(T("Request a song", "பாடலைக் கோரு")) }, singleLine = true, modifier = Modifier.weight(1f))
+                    Button(enabled = request.isNotBlank(), onClick = { GroupGuest.sendRequest(request.trim()); request = "" }) { Text(T("Send", "அனுப்பு")) }
+                }
+                Button(onClick = { MicService.send(ctx, MicService.ACTION_GUEST_LEAVE) }) { Text(T("Leave", "வெளியேறு")) }
+            }
+        }
+    }
+}

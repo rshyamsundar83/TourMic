@@ -28,6 +28,24 @@ battery saver, backup and restore.
 **Setup wizard** on first run (language, permissions, lyrics access, offline voices, AIMP, mic test).
 **Widget** and **Quick Settings tile** (tap on/off, red while live) and a notification with *Stop mic* / *Silence all*.
 
+## v2.0.0
+
+* **AI noise remover (RNNoise)** with the earlier spectral remover as fallback; **echo canceller** (experimental, tested on a simulated 250 ms echo: ~23 dB after 10 s);
+  **room check** (slowly raises the mic, learns the room's howl frequencies, sets a safe gain).
+* **Output pickers**: live voice, announcements and an optional "hear myself" output; wired-mic + Bluetooth speaker handled on purpose.
+* **Announcement voice**: pitch, speed, bass, treble, hall, loudness, presets, voice per language; **6 spoken languages** (Tamil, English, Hindi, Telugu, Malayalam, Kannada) picked automatically per part of the text; **translate-then-speak**.
+* **Karaoke in any language**: lyrics as Original / Tamil letters / Tamil meaning / both; tap a line (or the Word helper) for Tamil letters + meaning;
+  English words in Tamil letters from a bundled pronunciation dictionary ("food" -> பூட்); Hindi/Telugu/Kannada/Malayalam to Tamil letters via ICU (offline);
+  meaning via ML Kit (offline after a one-time pack download for English, Hindi, Telugu, Kannada; Malayalam uses an unofficial web fallback and needs internet).
+* **Group singing (Wi-Fi, no internet)**: host (connected to the speaker) + guests (their phones' mics, sent as mu-law audio over UDP),
+  PIN, auto-discovery, per-singer volume/mute, auto-mix, lyrics and song title on every guest phone, song requests into the host's queue.
+* **Built-in player** (Media3): song list, key +-6 semitones, tempo, A-B loop, same output as your voice; lyrics follow it.
+* Headset button as talk key (optional), quiz/buzzer/timer helper.
+
+Build without the native noise remover: `gradle assembleDebug -PnoNative=true`.
+
+Not included yet: place-based announcements, vocal remover for the built-in player, note-by-note scoring, QR-code joining.
+
 ## Loudness and delay (v1.0.1)
 
 * Automatic voice leveler (Settings -> Voice -> loudness Off / Medium / High / Max) brings your voice up to song level; background noise is not boosted.

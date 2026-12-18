@@ -27,7 +27,7 @@ object PlayerBridge {
 
     private fun controllers(ctx: Context): List<MediaController> = try {
         ctx.getSystemService(MediaSessionManager::class.java)
-            .getActiveSessions(ComponentName(ctx, PlayerListener::class.java))
+            .getActiveSessions(ComponentName(ctx, PlayerListener::class.java)).filter { it.packageName != ctx.packageName }
     } catch (e: SecurityException) { emptyList() } catch (e: Exception) { emptyList() }
 
     private fun isPlaying(c: MediaController) = c.playbackState?.state == PlaybackState.STATE_PLAYING
@@ -55,7 +55,11 @@ object PlayerBridge {
         }.getOrDefault(c.packageName))
     }.distinctBy { it.first }
 
+    /** The built-in player is used when it is playing, or when no other player is open. */
+    private fun useLocal(ctx: Context) = LocalPlayer.hasSongs() && (LocalPlayer.isPlaying() || pick(ctx) == null)
+
     fun info(ctx: Context): Info? {
+        if (useLocal(ctx)) LocalPlayer.info()?.let { return it }
         val c = pick(ctx) ?: return null
         val md = c.metadata
         val ps = c.playbackState
@@ -71,12 +75,13 @@ object PlayerBridge {
     }
 
     fun toggle(ctx: Context) {
+        if (useLocal(ctx)) { LocalPlayer.toggle(ctx); return }
         val c = pick(ctx) ?: return
         if (isPlaying(c)) c.transportControls.pause() else c.transportControls.play()
     }
-    fun pause(ctx: Context) { pick(ctx)?.let { if (isPlaying(it)) it.transportControls.pause() } }
-    fun next(ctx: Context) { pick(ctx)?.transportControls?.skipToNext() }
-    fun prev(ctx: Context) { pick(ctx)?.transportControls?.skipToPrevious() }
+    fun pause(ctx: Context) { LocalPlayer.pause(); pick(ctx)?.let { if (isPlaying(it)) it.transportControls.pause() } }
+    fun next(ctx: Context) { if (useLocal(ctx)) LocalPlayer.next(ctx) else pick(ctx)?.transportControls?.skipToNext() }
+    fun prev(ctx: Context) { if (useLocal(ctx)) LocalPlayer.prev(ctx) else pick(ctx)?.transportControls?.skipToPrevious() }
 
     fun launchAimp(ctx: Context) {
         val i = ctx.packageManager.getLaunchIntentForPackage(AIMP)

@@ -76,6 +76,26 @@ data class Config(
     val antiHowlHz: Int = 3,           // tiny frequency shift that stops feedback building up (speaker only)
     val ttsLoud: Int = 1,              // announcement loudness: 0 normal, 1 loud, 2 max
     val keepBt: Boolean = true,        // keep sound on the Bluetooth speaker when a wired mic is plugged in
+    val aiNoise: Boolean = true,       // AI noise remover (RNNoise)
+    val voiceOut: String = "",         // chosen output for the live voice ("" = automatic)
+    val annOut: String = "",           // chosen output for announcements
+    val monitorOut: String = "",       // optional second output to hear yourself
+    val monitorVol: Int = 70,
+    val ttsPitch: Int = 100,
+    val ttsBass: Int = 0,
+    val ttsTreble: Int = 0,
+    val ttsReverb: Int = 0,
+    val ttsVoices: String = "",        // preferred voice per language: "ta=name;en=name"
+    val lyricView: Int = 0,            // 0 original, 1 Tamil letters, 2 Tamil meaning, 3 original + meaning
+    val srcLang: String = "auto",
+    val guestName: String = "",
+    val lastHost: String = "",
+    val autoMix: Boolean = true,
+    val headsetKey: Boolean = false,
+    val aec: Boolean = false,          // echo canceller (experimental)
+    val roomNotches: String = "",      // from the room check: "freq:gain;freq:gain"
+    val roomSafe: Int = 0,             // safe total mic gain x100 from the room check (0 = not measured)
+    val roomOut: String = "",          // output the room check was made on
     val playerPkg: String = "",   // "" = auto (AIMP first)
     val phrases: List<Phrase> = DEFAULT_PHRASES,
     val names: List<String> = emptyList(),
@@ -100,6 +120,9 @@ object MicState {
     val message = MutableStateFlow<String?>(null)
     val reminders = MutableStateFlow<List<Reminder>>(emptyList())
     val appDelayMs = MutableStateFlow(0)
+    val calibrating = MutableStateFlow(false)
+    val singing = MutableStateFlow(false)
+    val calibProgress = MutableStateFlow(0f)
 }
 
 fun tr(en: String, ta: String): String = if (ConfigRepo.config.value.lang == Lang.TA) ta else en
@@ -184,7 +207,13 @@ object ConfigRepo {
             limitPct = p.getInt("limitPct", d.limitPct), batterySaver = p.getBoolean("batterySaver", d.batterySaver),
             fontSp = p.getInt("fontSp", d.fontSp), secPerLine = p.getInt("secPerLine", d.secPerLine),
             autoFetch = p.getBoolean("autoFetch", d.autoFetch), loudness = p.getInt("loudness", d.loudness), clarity = p.getBoolean("clarity", d.clarity),
-            noiseRed = p.getInt("noiseRed", d.noiseRed), antiHowlHz = p.getInt("antiHowlHz", d.antiHowlHz),
+            noiseRed = p.getInt("noiseRed", d.noiseRed), aiNoise = p.getBoolean("aiNoise", d.aiNoise),
+            voiceOut = p.getString("voiceOut", d.voiceOut) ?: "", annOut = p.getString("annOut", d.annOut) ?: "", monitorOut = p.getString("monitorOut", d.monitorOut) ?: "",
+            monitorVol = p.getInt("monitorVol", d.monitorVol), ttsPitch = p.getInt("ttsPitch", d.ttsPitch), ttsBass = p.getInt("ttsBass", d.ttsBass),
+            ttsTreble = p.getInt("ttsTreble", d.ttsTreble), ttsReverb = p.getInt("ttsReverb", d.ttsReverb), ttsVoices = p.getString("ttsVoices", d.ttsVoices) ?: "",
+            lyricView = p.getInt("lyricView", d.lyricView), srcLang = p.getString("srcLang", d.srcLang) ?: "auto", guestName = p.getString("guestName", d.guestName) ?: "",
+            lastHost = p.getString("lastHost", d.lastHost) ?: "", autoMix = p.getBoolean("autoMix", d.autoMix), headsetKey = p.getBoolean("headsetKey", d.headsetKey), aec = p.getBoolean("aec", d.aec),
+            roomNotches = p.getString("roomNotches", d.roomNotches) ?: "", roomSafe = p.getInt("roomSafe", d.roomSafe), roomOut = p.getString("roomOut", d.roomOut) ?: "", antiHowlHz = p.getInt("antiHowlHz", d.antiHowlHz),
             ttsLoud = p.getInt("ttsLoud", d.ttsLoud), keepBt = p.getBoolean("keepBt", d.keepBt), playerPkg = p.getString("playerPkg", d.playerPkg) ?: d.playerPkg,
             phrases = p.phraseList("phrases", d.phrases), names = p.strList("names", d.names),
             favs = p.strList("favs", d.favs), recents = p.strList("recents", d.recents),
@@ -215,6 +244,10 @@ object ConfigRepo {
             .putInt("quietCapPct", c.quietCapPct).putInt("limitPct", c.limitPct).putBoolean("batterySaver", c.batterySaver)
             .putInt("fontSp", c.fontSp).putInt("secPerLine", c.secPerLine)
             .putInt("loudness", c.loudness).putBoolean("clarity", c.clarity)
+            .putBoolean("aiNoise", c.aiNoise).putString("voiceOut", c.voiceOut).putString("annOut", c.annOut).putString("monitorOut", c.monitorOut)
+            .putInt("monitorVol", c.monitorVol).putInt("ttsPitch", c.ttsPitch).putInt("ttsBass", c.ttsBass).putInt("ttsTreble", c.ttsTreble).putInt("ttsReverb", c.ttsReverb)
+            .putString("ttsVoices", c.ttsVoices).putInt("lyricView", c.lyricView).putString("srcLang", c.srcLang).putString("guestName", c.guestName)
+            .putString("lastHost", c.lastHost).putBoolean("autoMix", c.autoMix).putBoolean("headsetKey", c.headsetKey).putBoolean("aec", c.aec).putString("roomNotches", c.roomNotches).putInt("roomSafe", c.roomSafe).putString("roomOut", c.roomOut)
             .putInt("noiseRed", c.noiseRed).putInt("antiHowlHz", c.antiHowlHz).putInt("ttsLoud", c.ttsLoud).putBoolean("keepBt", c.keepBt).putBoolean("autoFetch", c.autoFetch).putString("playerPkg", c.playerPkg)
             .putString("phrases", ph.toString())
             .putString("names", JSONArray(c.names).toString())

@@ -11,6 +11,8 @@ import android.os.Build
 
 enum class OutKind { HEADPHONES, SPEAKER, UNKNOWN }
 
+data class OutDev(val key: String, val label: String)
+
 object AudioRoute {
     fun findInput(am: AudioManager, src: MicSource): AudioDeviceInfo? {
         val types = when (src) {
@@ -66,6 +68,40 @@ object AudioRoute {
                 (Build.VERSION.SDK_INT >= 31 && (it.type == AudioDeviceInfo.TYPE_BLE_HEADSET || it.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
         }
     }
+
+    private val outTypes = setOf(
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+        AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_USB_DEVICE,
+        AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_HEARING_AID, 26, 27, 30,
+    )
+
+    fun keyOf(d: AudioDeviceInfo) = "${d.type}|${d.productName}|${if (Build.VERSION.SDK_INT >= 28) d.address else ""}"
+
+    private fun typeName(t: Int) = when (t) {
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> tr("Phone speaker", "போன் ஸ்பீக்கர்")
+        AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> tr("Wired", "வயர்")
+        AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET -> "USB"
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth"
+        AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> tr("Bluetooth (call)", "புளூடூத் (அழைப்பு)")
+        else -> tr("Output", "வெளியீடு")
+    }
+
+    /** Every output Android currently offers (it may list only one Bluetooth device at a time). */
+    fun listOutputs(ctx: Context): List<OutDev> {
+        val am = ctx.getSystemService(AudioManager::class.java)
+        return am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter { it.type in outTypes }
+            .map { OutDev(keyOf(it), (it.productName?.toString() ?: "") + " - " + typeName(it.type)) }.distinctBy { it.key }
+    }
+
+    fun find(ctx: Context, key: String): AudioDeviceInfo? {
+        if (key.isBlank()) return null
+        val am = ctx.getSystemService(AudioManager::class.java)
+        return am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull { keyOf(it) == key }
+    }
+
+    /** The output chosen by the user, or (if a wired mic took over) the Bluetooth speaker, or automatic. */
+    fun outputFor(ctx: Context, key: String, keepBt: Boolean): AudioDeviceInfo? =
+        find(ctx, key) ?: if (keepBt) bluetoothOutWhenWired(ctx) else null
 
     /** Best guess at where sound is going: headphones (low feedback risk) or a speaker (high). */
     fun outputInfo(ctx: Context): Pair<OutKind, String> {
