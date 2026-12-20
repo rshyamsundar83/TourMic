@@ -104,6 +104,8 @@ internal fun LyricLine(line: LrcLine, current: Boolean, sizeSp: Int) {
 fun KaraokeTab() {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+    KeepAwake()
+    var fullLyrics by remember { mutableStateOf(false) }
     val cfg by ConfigRepo.config.collectAsState()
     val live by MicState.running.collectAsState()
     val level by MicState.level.collectAsState()
@@ -254,6 +256,7 @@ fun KaraokeTab() {
     }
 
     wordCard?.let { WordCardDialog(it, srcLang) { wordCard = null } }
+    if (fullLyrics) FullLyricsDialog(shown, idx) { fullLyrics = false }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         // ---- player ----
@@ -311,6 +314,7 @@ fun KaraokeTab() {
             OutlinedButton(onClick = { ConfigRepo.update { it.copy(fontSp = (it.fontSp + 2).coerceAtMost(48)) } }) { Text("A+") }
             OutlinedButton(onClick = { offset -= 500 }) { Text("⏪ 0.5s") }
             OutlinedButton(onClick = { offset += 500 }) { Text("0.5s ⏩") }
+            OutlinedButton(onClick = { fullLyrics = true }) { Text("⛶ " + T("Full screen", "முழுத்திரை")) }
             OutlinedButton(onClick = { dialog = "edit" }) { Text("✎ " + T("Paste/Edit", "ஒட்டு/திருத்து")) }
             OutlinedButton(onClick = { importer.launch(arrayOf("*/*")) }) { Text("📂 " + T("Import", "இறக்குமதி")) }
             OutlinedButton(enabled = title.isNotBlank(), onClick = {
@@ -391,6 +395,7 @@ fun KaraokeTab() {
                 val e = SingerQueue.items.removeAt(0)
                 val s = if (e.song.isBlank()) "" else tr(". Song: ${e.song}", ". பாடல்: ${e.song}")
                 MicService.send(ctx, MicService.ACTION_SPEAK, text = tr("Next singer: ${e.singer}", "அடுத்த பாடகர்: ${e.singer}") + s, repeat = 1)
+                if (GroupHost.running.value && GroupHost.stage) GroupHost.soloByName(e.singer)
             }) { Text("▶ " + T("Call next singer", "அடுத்த பாடகரை அழை")) }
         }
 

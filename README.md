@@ -28,6 +28,14 @@ battery saver, backup and restore.
 **Setup wizard** on first run (language, permissions, lyrics access, offline voices, AIMP, mic test).
 **Widget** and **Quick Settings tile** (tap on/off, red while live) and a notification with *Stop mic* / *Silence all*.
 
+## v2.1.0
+
+* **Join by QR code**: the host shows a QR code (and can share an invite); guests scan it in the app (Group > Join > Scan QR) or with the phone camera (tripmic:// link opens the app and connects).
+* **Guests**: hear yourself in your own headphones (optional), reaction buttons, connection quality, automatic reconnect, screen stays on, Wi-Fi kept awake.
+* **Host**: stage mode (only the called singer is heard, follows "Call next singer"), solo per singer, lock the room, all-guests volume, mute/unmute all, hotspot shortcut, share invite, applause when guests clap.
+* Full-screen lyrics (tap to close) for a TV or reading from a distance.
+* **Build**: the GitHub workflow now builds with the AI noise remover first and falls back to a build without it, and prints the real compiler errors on the run page (Annotations).
+
 ## v2.0.0
 
 * **AI noise remover (RNNoise)** with the earlier spectral remover as fallback; **echo canceller** (experimental, tested on a simulated 250 ms echo: ~23 dB after 10 s);

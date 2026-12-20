@@ -16,8 +16,39 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.9
-      - run: gradle assembleDebug --no-daemon
+
+      # 1) full build, with the AI noise remover (native code)
+      - name: Build (full)
+        id: full
+        continue-on-error: true
+        run: gradle assembleDebug --no-daemon --console=plain > build_full.log 2>&1
+
+      # 2) if that fails, try again without the native part so you still get an APK
+      - name: Build (without native noise remover)
+        id: lite
+        if: steps.full.outcome == 'failure'
+        continue-on-error: true
+        run: gradle assembleDebug --no-daemon --console=plain -PnoNative=true > build_lite.log 2>&1
+
+      # show the real compiler errors on the run page (Annotations), so they are easy to read and share
+      - name: Show errors
+        if: steps.full.outcome == 'failure'
+        run: |
+          for f in build_full.log build_lite.log; do
+            [ -f "$f" ] || continue
+            grep -E "^e: |error: |What went wrong|Execution failed|Could not |not found" "$f" | sed 's/%/ percent /g' | cut -c1-400 | head -5 | while IFS= read -r line; do
+              echo "::error title=$f::$line"
+            done
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-logs
+          path: build_*.log
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
           name: TripMic-debug-apk
           path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

@@ -134,6 +134,7 @@ fun SettingsTab(requestPerms: () -> Unit) {
                     Toast.makeText(ctx, tr("Language packs ready: $ok / $total", "மொழித் தொகுப்புகள் தயார்: $ok / $total"), Toast.LENGTH_LONG).show()
                 }
             }) { Text(T("Download language packs", "மொழித் தொகுப்புகளைப் பதிவிறக்கு")) }
+            SwitchRow(T("Keep the screen on during karaoke and group singing", "கரோக்கி மற்றும் குழு பாடலின்போது திரையை இயக்கத்தில் வை"), cfg.keepAwake) { v -> up { it.copy(keepAwake = v) } }
             SwitchRow(T("Headset button starts/stops the mic (takes over the media button)", "ஹெட்செட் பொத்தான் மைக்கைத் தொடங்கும்/நிறுத்தும் (மீடியா பொத்தானை எடுத்துக்கொள்ளும்)"), cfg.headsetKey) { v -> up { it.copy(headsetKey = v) } }
         }
         Section(T("Backup", "காப்புப்பிரதி"), T("Saves settings and phrases to one file. Lyrics are stored separately on the phone.", "அமைப்புகளும் சொற்றொடர்களும் ஒரே கோப்பில் சேமிக்கப்படும். வரிகள் போனில் தனியாக இருக்கும்.")) {

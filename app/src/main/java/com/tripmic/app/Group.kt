@@ -64,12 +64,16 @@ class RemoteSinger(val id: Int, var name: String, val ip: String, val out: Buffe
     @Volatile var gainPct = 100
     @Volatile var muted = false
     @Volatile var level = 0f
+    @Volatile var lastSeq = -1
+    @Volatile var recv = 0
+    @Volatile var lost = 0
+    @Volatile var lossPct = 0
     var curGain = 1f
     var tmp = FloatArray(1024)
     var rms = 0f
 }
 
-data class SingerUi(val id: Int, val name: String, val level: Float, val gainPct: Int, val muted: Boolean)
+data class SingerUi(val id: Int, val name: String, val level: Float, val gainPct: Int, val muted: Boolean, val loss: Int, val solo: Boolean)
 
 /** The phone that is connected to the speaker: mixes every guest singer into the sound. */
 object GroupHost {
@@ -82,6 +86,12 @@ object GroupHost {
     val address = MutableStateFlow("")
     @Volatile var pin = "0000"
     @Volatile var autoMix = true
+    @Volatile var locked = false          // no new guests can join
+    @Volatile var stage = false           // only the called singer is heard
+    @Volatile var masterPct = 100         // volume of all guests together
+    @Volatile private var soloId = 0
+    val reaction = MutableStateFlow("")
+    private var lastApplause = 0L
 
     private val map = ConcurrentHashMap<Int, RemoteSinger>()
     private var server: ServerSocket? = null
@@ -137,7 +147,7 @@ object GroupHost {
     }
 
     private fun refresh() {
-        singers.value = map.values.sortedBy { it.id }.map { SingerUi(it.id, it.name, it.level, it.gainPct, it.muted) }
+        singers.value = map.values.sortedBy { it.id }.map { SingerUi(it.id, it.name, it.level, it.gainPct, it.muted, it.lossPct, soloId == it.id) }
     }
 
     private fun send(s: RemoteSinger, j: JSONObject) {
@@ -151,7 +161,7 @@ object GroupHost {
             val rd = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
             val wr = BufferedWriter(OutputStreamWriter(sock.getOutputStream(), Charsets.UTF_8))
             val hello = JSONObject(rd.readLine() ?: return)
-            if (hello.optString("t") != "hello" || hello.optString("pin") != pin) {
+            if (hello.optString("t") != "hello" || hello.optString("pin") != pin || locked) {
                 wr.write("{\"t\":\"deny\"}\n"); wr.flush(); sock.close(); return
             }
             val id = synchronized(this) { nextId++ and 0xFF }.let { if (it == 0) 1 else it }
@@ -163,9 +173,18 @@ object GroupHost {
             while (true) {
                 val line = rd.readLine() ?: break
                 val j = JSONObject(line)
-                if (j.optString("t") == "request") {
-                    val song = j.optString("song"); val who = s.name
-                    main.post { SingerQueue.items.add(SingerQueue.Entry(who, song)) }
+                when (j.optString("t")) {
+                    "request" -> {
+                        val song = j.optString("song"); val who = s.name
+                        main.post { SingerQueue.items.add(SingerQueue.Entry(who, song)) }
+                    }
+                    "ping" -> send(s, JSONObject().put("t", "pong").put("ts", j.optLong("ts")))
+                    "react" -> {
+                        val e = j.optString("e")
+                        reaction.value = s.name + " " + e
+                        val now = System.currentTimeMillis()
+                        if (e == "\uD83D\uDC4F" && now - lastApplause > 3000) { lastApplause = now; Chime.applause() }
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -178,7 +197,12 @@ object GroupHost {
     private fun audio(b: ByteArray, len: Int, ip: String) {
         if (len < 6 || b[0] != 'T'.code.toByte() || b[1] != 'M'.code.toByte()) return
         val s = map[b[2].toInt() and 0xFF] ?: return
-        if (s.ip != ip || s.muted) return
+        if (s.ip != ip) return
+        val seq = ((b[3].toInt() and 0xFF) shl 8) or (b[4].toInt() and 0xFF)
+        if (s.lastSeq >= 0) { val gap = (seq - s.lastSeq - 1) and 0xFFFF; if (gap in 1..50) s.lost += gap }
+        s.lastSeq = seq; s.recv++
+        if (s.recv + s.lost >= 200) { s.lossPct = s.lost * 100 / (s.recv + s.lost); s.recv = 0; s.lost = 0 }
+        if (s.muted) return
         var w = s.wr
         for (i in 5 until len) { s.ring[(w and MASK.toLong()).toInt()] = Ulaw.dec(b[i]) / 32768f; w++ }
         s.wr = w
@@ -207,7 +231,7 @@ object GroupHost {
             maxRms = max(maxRms, s.rms)
         }
         for (s in map.values) {
-            var target = if (s.muted) 0f else s.gainPct / 100f
+            var target = if (s.muted || (soloId != 0 && s.id != soloId)) 0f else s.gainPct / 100f * masterPct / 100f
             if (autoMix && maxRms > 0.01f && s.rms < 0.25f * maxRms) target *= 0.3f
             s.curGain += (target - s.curGain) * 0.2f
             val g = s.curGain
@@ -237,6 +261,22 @@ object GroupHost {
         map[id]?.let { it.muted = m; send(it, JSONObject().put("t", "mute").put("on", m)) }
         refresh()
     }
+    /** Only this singer is heard (tap again to hear everyone). */
+    fun solo(id: Int) { soloId = if (soloId == id) 0 else id; refresh() }
+    fun soloByName(name: String): Boolean {
+        val s = map.values.firstOrNull { it.name.equals(name.trim(), true) }
+        return if (s != null) { soloId = s.id; refresh(); true } else false
+    }
+    fun clearSolo() { soloId = 0; refresh() }
+    fun muteAll(m: Boolean) { for (s in map.values) setMuted(s.id, m) }
+
+    /** The link inside the QR code: tripmic://join?host=...&pin=... */
+    fun joinLink(): String {
+        val ips = localIps()
+        val ip = ips.firstOrNull { it.startsWith("192.168.") } ?: ips.firstOrNull() ?: ""
+        return "tripmic://join?host=$ip&pin=$pin"
+    }
+
     fun kick(id: Int) { map[id]?.let { runCatching { it.out.close() } } }
 }
 
@@ -249,6 +289,12 @@ object GroupGuest {
     val lyrics = MutableStateFlow("")
     val hostMsg = MutableStateFlow("")
     val hostMuted = MutableStateFlow(false)
+    val rtt = MutableStateFlow(0)
+    @Volatile private var wantConn = false
+    @Volatile private var lastHost = ""
+    @Volatile private var lastName = ""
+    @Volatile private var lastPin = ""
+    @Volatile private var retries = 0
     @Volatile private var posMs = 0L
     @Volatile private var posAt = 0L
     @Volatile private var sock: Socket? = null
@@ -262,8 +308,19 @@ object GroupGuest {
 
     fun position(): Long = if (playing.value) posMs + (System.currentTimeMillis() - posAt) else posMs
 
-    fun connect(host: String, name: String, pin: String, onConnected: () -> Unit) {
+    fun wantsConnection() = wantConn
+
+    /** After a dropped connection: try again (about every 3 s, up to 40 times). */
+    fun retry(onConnected: () -> Unit) {
+        if (!wantConn || status.value != "lost" || retries >= 40) { if (retries >= 40) wantConn = false; return }
+        retries++
+        connect(lastHost, lastName, lastPin, true, onConnected)
+    }
+
+    fun connect(host: String, name: String, pin: String, retrying: Boolean = false, onConnected: () -> Unit) {
         if (status.value == "connecting" || status.value == "connected") return
+        wantConn = true; lastHost = host; lastName = name; lastPin = pin
+        if (!retrying) retries = 0
         status.value = "connecting"
         Thread {
             try {
@@ -274,10 +331,17 @@ object GroupGuest {
                 writer = wr
                 wr.write(JSONObject().put("t", "hello").put("name", name).put("pin", pin).toString() + "\n"); wr.flush()
                 val first = JSONObject(rd.readLine() ?: throw Exception("closed"))
-                if (first.optString("t") != "welcome") { status.value = "denied"; s.close(); return@Thread }
+                if (first.optString("t") != "welcome") { status.value = "denied"; wantConn = false; s.close(); return@Thread }
                 myId = first.optInt("id"); udpPort = first.optInt("udp", GroupHost.UDP_PORT)
                 hostAddr = InetAddress.getByName(host); udp = DatagramSocket()
                 status.value = "connected"
+                retries = 0
+                Thread {
+                    while (status.value == "connected" && sock === s) {
+                        send(JSONObject().put("t", "ping").put("ts", System.nanoTime()))
+                        try { Thread.sleep(2000) } catch (e: Exception) { }
+                    }
+                }.start()
                 onConnected()
                 while (true) {
                     val j = JSONObject(rd.readLine() ?: break)
@@ -289,11 +353,16 @@ object GroupGuest {
                         "lyrics" -> lyrics.value = j.optString("text")
                         "msg" -> hostMsg.value = j.optString("text")
                         "mute" -> hostMuted.value = j.optBoolean("on")
+                        "pong" -> rtt.value = ((System.nanoTime() - j.optLong("ts")) / 1_000_000L).toInt().coerceIn(0, 9999)
                     }
                 }
                 if (status.value == "connected") status.value = "lost"
             } catch (e: Exception) {
-                if (status.value != "denied") status.value = if (status.value == "connected") "lost" else "idle"
+                if (retrying) { try { Thread.sleep(3000) } catch (x: Exception) { }; status.value = "lost" }
+                else if (status.value != "denied") {
+                    if (status.value != "connected") wantConn = false
+                    status.value = if (status.value == "connected") "lost" else "idle"
+                }
             } finally { closeAll() }
         }.start()
     }
@@ -303,7 +372,14 @@ object GroupGuest {
         sock = null; udp = null; writer = null
     }
 
-    fun disconnect() { status.value = "idle"; closeAll(); lyrics.value = ""; title.value = "" }
+    private fun send(j: JSONObject) {
+        val w = writer ?: return
+        try { synchronized(w) { w.write(j.toString()); w.write("\n"); w.flush() } } catch (e: Exception) { }
+    }
+
+    fun react(emoji: String) { Thread { send(JSONObject().put("t", "react").put("e", emoji)) }.start() }
+
+    fun disconnect() { wantConn = false; status.value = "idle"; closeAll(); lyrics.value = ""; title.value = "" }
 
     fun sendRequest(song: String) {
         val w = writer ?: return

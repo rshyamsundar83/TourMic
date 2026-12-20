@@ -10,8 +10,8 @@ android {
         applicationId = "com.tripmic.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "2.0.0"
+        versionCode = 5
+        versionName = "2.1.0"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
     buildTypes { release { isMinifyEnabled = false } }
@@ -20,6 +20,8 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+    // use the NDK that the build machine already has (avoids a download that can fail)
+    System.getenv("ANDROID_NDK_LATEST_HOME")?.substringAfterLast('/')?.takeIf { it.isNotBlank() }?.let { ndkVersion = it }
     buildFeatures { compose = true }
 }
 
@@ -38,4 +40,6 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("androidx.media3:media3-exoplayer:1.4.1")
     implementation("com.google.mlkit:translate:17.0.3")
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
+    implementation("com.google.zxing:core:3.5.3")
 }

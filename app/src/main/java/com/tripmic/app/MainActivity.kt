@@ -1,6 +1,7 @@
 package com.tripmic.app
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -22,6 +23,7 @@ import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -46,7 +48,18 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handleLink(intent)
         setContent { Root { requestPerms() } }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleLink(intent)
+    }
+
+    private fun handleLink(i: Intent?) {
+        val d = i?.data ?: return
+        parseJoin(d.toString())?.let { Nav.join.value = it; Nav.tab.value = 3 }
     }
 
     override fun onResume() {
@@ -80,6 +93,8 @@ fun Root(requestPerms: () -> Unit) {
 @Composable
 fun App(requestPerms: () -> Unit) {
     var tab by remember { mutableIntStateOf(0) }
+    val navTab by Nav.tab.collectAsState()
+    LaunchedEffect(navTab) { if (navTab >= 0) { tab = navTab; Nav.tab.value = -1 } }
     val titles = listOf(T("Mic", "மைக்"), T("Announce", "அறிவிப்பு"), T("Karaoke", "கரோக்கி"), T("Group", "குழு"), T("Settings", "அமைப்புகள்"))
     Scaffold { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {

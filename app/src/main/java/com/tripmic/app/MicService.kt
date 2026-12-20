@@ -16,6 +16,7 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -84,6 +85,7 @@ class MicService : Service() {
     private lateinit var speaker: Speaker
     private val timers = HashMap<Long, Runnable>()
     private var keys: MediaSession? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private var lyricsTitle = ""
     private var lyricsText = ""
 
@@ -104,7 +106,9 @@ class MicService : Service() {
                 GroupHost.pushState(info, lyricsText)
             }
             if (singer != null && GroupGuest.status.value != "connected") stopSinger()
-            if (GroupHost.running.value || singer != null || GroupGuest.status.value == "connecting") handler.postDelayed(this, 250)
+            if (GroupGuest.status.value == "lost" && GroupGuest.wantsConnection()) GroupGuest.retry { handler.post { startSinger() } }
+            lockWifi(GroupHost.running.value || singer != null || GroupGuest.wantsConnection())
+            if (GroupHost.running.value || singer != null || GroupGuest.status.value == "connecting" || GroupGuest.wantsConnection()) handler.postDelayed(this, 250)
         }
     }
 
@@ -238,9 +242,20 @@ class MicService : Service() {
         getSystemService(NotificationManager::class.java).notify(NID, buildNotification())
     }
 
+    /** Keeps Wi-Fi awake and fast while hosting or singing in a group. */
+    private fun lockWifi(on: Boolean) {
+        if (on && wifiLock == null) {
+            try {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                wifiLock = wm.createWifiLock(mode, "tripmic").also { it.acquire() }
+            } catch (e: Exception) { }
+        } else if (!on && wifiLock != null) { runCatching { wifiLock?.release() }; wifiLock = null }
+    }
+
     private fun idle() = engine == null && singer == null && !MicState.speaking.value && focus == null &&
         MicState.reminders.value.isEmpty() && !GroupHost.running.value && GroupGuest.status.value != "connected" &&
-        GroupGuest.status.value != "connecting"
+        GroupGuest.status.value != "connecting" && !GroupGuest.wantsConnection()
 
     private fun shutdown() {
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -373,6 +388,7 @@ class MicService : Service() {
         GroupHost.stop()
         if (GroupGuest.status.value != "idle") GroupGuest.disconnect()
         keys?.release(); keys = null
+        lockWifi(false)
         speaker.shutdown()
         focus?.let { am.abandonAudioFocusRequest(it) }
         MicState.running.value = false

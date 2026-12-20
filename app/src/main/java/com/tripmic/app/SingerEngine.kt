@@ -1,7 +1,9 @@
 package com.tripmic.app
 
 import android.content.Context
+import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioTrack
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
@@ -23,6 +25,7 @@ class SingerEngine(private val ctx: Context) {
         val frame = 480
         var rec: AudioRecord? = null
         var chain: VoiceChain? = null
+        var mon: AudioTrack? = null
         try {
             val min = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
             val r = AudioRecord.Builder()
@@ -36,6 +39,18 @@ class SingerEngine(private val ctx: Context) {
             val inBuf = ShortArray(frame)
             val outBuf = ShortArray(frame)
             var lastUi = 0L
+            val cfg0 = ConfigRepo.config.value
+            if (cfg0.guestMonitor) {
+                // hear yourself in your own headphones (use headphones: a phone speaker would feed back)
+                val m = AudioTrack.Builder()
+                    .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                    .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(sr).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                    .setBufferSizeInBytes(frame * 8).build()
+                AudioRoute.find(ctx, cfg0.monitorOut)?.let { m.setPreferredDevice(it) }
+                m.play(); mon = m
+            }
             r.startRecording()
             MicState.singing.value = true
             while (running) {
@@ -48,6 +63,10 @@ class SingerEngine(private val ctx: Context) {
                 if (got < frame) continue
                 c.process(inBuf, frame, outBuf, ConfigRepo.config.value, 1f, false)
                 if (!MicState.muted.value && !GroupGuest.hostMuted.value) GroupGuest.sendAudio(outBuf)
+                mon?.let { m ->
+                    val v = ConfigRepo.config.value.guestMonVol / 100f
+                    m.write(ShortArray(frame) { (outBuf[it] * v).toInt().toShort() }, 0, frame, AudioTrack.WRITE_NON_BLOCKING)
+                }
                 val now = SystemClock.elapsedRealtime()
                 if (now - lastUi > 60) {
                     lastUi = now
@@ -59,6 +78,8 @@ class SingerEngine(private val ctx: Context) {
         } finally {
             runCatching { rec?.stop() }
             rec?.release()
+            runCatching { mon?.pause(); mon?.flush() }
+            mon?.release()
             chain?.release()
             MicState.singing.value = false
             MicState.level.value = 0f

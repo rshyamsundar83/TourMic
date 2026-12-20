@@ -92,6 +92,9 @@ data class Config(
     val lastHost: String = "",
     val autoMix: Boolean = true,
     val headsetKey: Boolean = false,
+    val guestMonitor: Boolean = false,   // guest hears their own voice in their headphones
+    val guestMonVol: Int = 70,
+    val keepAwake: Boolean = true,
     val aec: Boolean = false,          // echo canceller (experimental)
     val roomNotches: String = "",      // from the room check: "freq:gain;freq:gain"
     val roomSafe: Int = 0,             // safe total mic gain x100 from the room check (0 = not measured)
@@ -212,7 +215,8 @@ object ConfigRepo {
             monitorVol = p.getInt("monitorVol", d.monitorVol), ttsPitch = p.getInt("ttsPitch", d.ttsPitch), ttsBass = p.getInt("ttsBass", d.ttsBass),
             ttsTreble = p.getInt("ttsTreble", d.ttsTreble), ttsReverb = p.getInt("ttsReverb", d.ttsReverb), ttsVoices = p.getString("ttsVoices", d.ttsVoices) ?: "",
             lyricView = p.getInt("lyricView", d.lyricView), srcLang = p.getString("srcLang", d.srcLang) ?: "auto", guestName = p.getString("guestName", d.guestName) ?: "",
-            lastHost = p.getString("lastHost", d.lastHost) ?: "", autoMix = p.getBoolean("autoMix", d.autoMix), headsetKey = p.getBoolean("headsetKey", d.headsetKey), aec = p.getBoolean("aec", d.aec),
+            lastHost = p.getString("lastHost", d.lastHost) ?: "", autoMix = p.getBoolean("autoMix", d.autoMix), headsetKey = p.getBoolean("headsetKey", d.headsetKey),
+            guestMonitor = p.getBoolean("guestMonitor", d.guestMonitor), guestMonVol = p.getInt("guestMonVol", d.guestMonVol), keepAwake = p.getBoolean("keepAwake", d.keepAwake), aec = p.getBoolean("aec", d.aec),
             roomNotches = p.getString("roomNotches", d.roomNotches) ?: "", roomSafe = p.getInt("roomSafe", d.roomSafe), roomOut = p.getString("roomOut", d.roomOut) ?: "", antiHowlHz = p.getInt("antiHowlHz", d.antiHowlHz),
             ttsLoud = p.getInt("ttsLoud", d.ttsLoud), keepBt = p.getBoolean("keepBt", d.keepBt), playerPkg = p.getString("playerPkg", d.playerPkg) ?: d.playerPkg,
             phrases = p.phraseList("phrases", d.phrases), names = p.strList("names", d.names),
@@ -247,7 +251,7 @@ object ConfigRepo {
             .putBoolean("aiNoise", c.aiNoise).putString("voiceOut", c.voiceOut).putString("annOut", c.annOut).putString("monitorOut", c.monitorOut)
             .putInt("monitorVol", c.monitorVol).putInt("ttsPitch", c.ttsPitch).putInt("ttsBass", c.ttsBass).putInt("ttsTreble", c.ttsTreble).putInt("ttsReverb", c.ttsReverb)
             .putString("ttsVoices", c.ttsVoices).putInt("lyricView", c.lyricView).putString("srcLang", c.srcLang).putString("guestName", c.guestName)
-            .putString("lastHost", c.lastHost).putBoolean("autoMix", c.autoMix).putBoolean("headsetKey", c.headsetKey).putBoolean("aec", c.aec).putString("roomNotches", c.roomNotches).putInt("roomSafe", c.roomSafe).putString("roomOut", c.roomOut)
+            .putString("lastHost", c.lastHost).putBoolean("autoMix", c.autoMix).putBoolean("headsetKey", c.headsetKey).putBoolean("guestMonitor", c.guestMonitor).putInt("guestMonVol", c.guestMonVol).putBoolean("keepAwake", c.keepAwake).putBoolean("aec", c.aec).putString("roomNotches", c.roomNotches).putInt("roomSafe", c.roomSafe).putString("roomOut", c.roomOut)
             .putInt("noiseRed", c.noiseRed).putInt("antiHowlHz", c.antiHowlHz).putInt("ttsLoud", c.ttsLoud).putBoolean("keepBt", c.keepBt).putBoolean("autoFetch", c.autoFetch).putString("playerPkg", c.playerPkg)
             .putString("phrases", ph.toString())
             .putString("names", JSONArray(c.names).toString())

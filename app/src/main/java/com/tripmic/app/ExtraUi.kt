@@ -2,12 +2,17 @@ package com.tripmic.app
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -48,12 +53,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 
 private val prefixRe = Regex("^(AB:|A:|B:)\\s*")
 
@@ -359,6 +375,73 @@ private fun GuestLyrics() {
     }
 }
 
+/** Navigation requests from outside the screens (QR / link opened the app). */
+object Nav {
+    val tab = MutableStateFlow(-1)
+    val join = MutableStateFlow<Pair<String, String>?>(null)
+}
+
+/** tripmic://join?host=192.168.43.1&pin=1234 -> (host, pin) */
+fun parseJoin(raw: String): Pair<String, String>? {
+    val u = Uri.parse(raw.trim())
+    if (u.scheme != "tripmic" || u.host != "join") return null
+    val h = u.getQueryParameter("host") ?: return null
+    return h to (u.getQueryParameter("pin") ?: "")
+}
+
+@Composable
+fun KeepAwake() {
+    val cfg by ConfigRepo.config.collectAsState()
+    val view = LocalView.current
+    DisposableEffect(cfg.keepAwake) {
+        view.keepScreenOn = cfg.keepAwake
+        onDispose { view.keepScreenOn = false }
+    }
+}
+
+@Composable
+fun QrCode(text: String, size: Int = 220) {
+    val bmp = remember(text) {
+        try {
+            val m = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, 512, 512)
+            val b = Bitmap.createBitmap(512, 512, Bitmap.Config.RGB_565)
+            for (x in 0 until 512) for (y in 0 until 512) b.setPixel(x, y, if (m.get(x, y)) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
+            b.asImageBitmap()
+        } catch (e: Exception) { null }
+    }
+    if (bmp != null) Image(bitmap = bmp, contentDescription = "QR", modifier = Modifier.size(size.dp))
+}
+
+private fun scanQr(ctx: Context, onResult: (String) -> Unit) {
+    try {
+        val opts = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
+        GmsBarcodeScanning.getClient(ctx, opts).startScan()
+            .addOnSuccessListener { b -> b.rawValue?.let { onResult(it) } }
+            .addOnFailureListener { toast(ctx, tr("Scan cancelled or not available on this phone", "ஸ்கேன் ரத்து அல்லது இந்த போனில் கிடைக்கவில்லை")) }
+    } catch (e: Exception) { toast(ctx, tr("Scanner not available", "ஸ்கேனர் கிடைக்கவில்லை")) }
+}
+
+/** Big lyrics for a TV / projector or just reading from a distance. Tap to close. */
+@Composable
+fun FullLyricsDialog(lines: List<LrcLine>, idx: Int, onDismiss: () -> Unit) {
+    val ls = rememberLazyListState()
+    LaunchedEffect(idx) { if (idx >= 0) ls.animateScrollToItem((idx - 1).coerceAtLeast(0)) }
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Box(Modifier.fillMaxSize().background(Color.Black).clickable { onDismiss() }) {
+            LazyColumn(state = ls, contentPadding = PaddingValues(24.dp), modifier = Modifier.fillMaxSize()) {
+                itemsIndexed(lines) { i, l ->
+                    val body = MeaningStore.clean(l.text)
+                    Text(body, color = if (i == idx) Color(0xFFFFEB3B) else Color(0xFFBDBDBD),
+                        fontSize = if (i == idx) 40.sp else 30.sp, fontWeight = if (i == idx) FontWeight.Bold else FontWeight.Normal,
+                        textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp))
+                }
+            }
+        }
+    }
+}
+
+private fun qualityText(loss: Int) = if (loss <= 2) "📶 " + tr("good", "நன்று") else if (loss <= 8) "📶 " + tr("ok", "சரி") else "📶 " + tr("weak", "பலவீனம்")
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun GroupTab() {
@@ -367,19 +450,35 @@ fun GroupTab() {
     val hostRun by GroupHost.running.collectAsState()
     val singers by GroupHost.singers.collectAsState()
     val addr by GroupHost.address.collectAsState()
+    val reaction by GroupHost.reaction.collectAsState()
     val status by GroupGuest.status.collectAsState()
+    val rtt by GroupGuest.rtt.collectAsState()
     val level by MicState.level.collectAsState()
     val muted by MicState.muted.collectAsState()
     val hostMuted by GroupGuest.hostMuted.collectAsState()
+    val navJoin by Nav.join.collectAsState()
     var pin by remember { mutableStateOf((1000..9999).random().toString()) }
     var joinPin by remember { mutableStateOf("") }
     var host by remember { mutableStateOf(cfg.lastHost) }
     var found by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     var request by remember { mutableStateOf("") }
+    var locked by remember { mutableStateOf(false) }
+    var stage by remember { mutableStateOf(false) }
+    var master by remember { mutableIntStateOf(100) }
+    KeepAwake()
+    fun connect(h: String, p: String) {
+        ConfigRepo.update { it.copy(lastHost = h) }
+        GroupGuest.status.value = "idle"
+        MicService.send(ctx, MicService.ACTION_GUEST_JOIN, host = h, name = cfg.guestName.ifBlank { "Singer" }, pin = p)
+    }
     DisposableEffect(Unit) {
         val f = HostFinder(ctx) { found = it }
         f.start()
         onDispose { f.stop() }
+    }
+    // a QR code or link opened the app: fill in and connect
+    LaunchedEffect(navJoin) {
+        navJoin?.let { (h, p) -> host = h; joinPin = p; Nav.join.value = null; if (h.isNotBlank() && p.isNotBlank()) connect(h, p) }
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(T("Sing together from several phones. One phone (the host) is connected to the speaker; everyone else joins over Wi-Fi. No internet needed.",
@@ -388,19 +487,39 @@ fun GroupTab() {
 
         Expander("📡 " + T("Host: I have the speaker", "ஹோஸ்ட்: என்னிடம் ஸ்பீக்கர் உள்ளது"), initiallyOpen = true) {
             if (!hostRun) {
-                Text(T("1. Turn on this phone's Wi-Fi hotspot (or use a shared Wi-Fi).  2. Connect this phone to the speaker.  3. Press Start and tell the others the PIN.",
-                    "1. இந்த போனின் Wi-Fi ஹாட்ஸ்பாட்டை இயக்குங்கள் (அல்லது பகிரப்பட்ட Wi-Fi).  2. போனை ஸ்பீக்கருடன் இணையுங்கள்.  3. தொடங்கு அழுத்தி PIN-ஐ மற்றவர்களுக்குச் சொல்லுங்கள்."),
+                Text(T("1. Turn on this phone's Wi-Fi hotspot (or use a shared Wi-Fi).  2. Connect this phone to the speaker.  3. Press Start, then let guests scan the QR code.",
+                    "1. இந்த போனின் Wi-Fi ஹாட்ஸ்பாட்டை இயக்குங்கள் (அல்லது பகிரப்பட்ட Wi-Fi).  2. போனை ஸ்பீக்கருடன் இணையுங்கள்.  3. தொடங்கு அழுத்தி, விருந்தினர்கள் QR குறியீட்டை ஸ்கேன் செய்யட்டும்."),
                     style = MaterialTheme.typography.bodySmall)
+                OutlinedButton(onClick = {
+                    try { ctx.startActivity(Intent("android.settings.TETHER_SETTINGS").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                    catch (e: Exception) { try { ctx.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (x: Exception) { } }
+                }) { Text("📶 " + T("Open hotspot settings", "ஹாட்ஸ்பாட் அமைப்புகளைத் திற")) }
                 OutlinedTextField(pin, { pin = it.filter { c -> c.isDigit() }.take(6) }, label = { Text("PIN") }, singleLine = true)
                 Button(enabled = pin.length >= 4, onClick = { MicService.send(ctx, MicService.ACTION_HOST_START, pin = pin) }) { Text("▶ " + T("Start hosting", "ஹோஸ்டிங் தொடங்கு")) }
             } else {
                 Text("📶 $addr", fontWeight = FontWeight.Bold)
+                Text(T("Guests: scan this QR code (Group > Join > Scan QR, or the phone's camera)", "விருந்தினர்கள்: இந்த QR குறியீட்டை ஸ்கேன் செய்யுங்கள் (குழு > சேர் > QR ஸ்கேன், அல்லது போன் கேமரா)"), style = MaterialTheme.typography.bodySmall)
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { QrCode(GroupHost.joinLink(), 220) }
+                OutlinedButton(onClick = {
+                    val i = Intent(Intent.ACTION_SEND).setType("text/plain")
+                        .putExtra(Intent.EXTRA_TEXT, "TripMic: " + GroupHost.joinLink() + "\n" + addr)
+                    ctx.startActivity(Intent.createChooser(i, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }) { Text("📤 " + T("Share invite", "அழைப்பைப் பகிர்")) }
+                if (reaction.isNotBlank()) Text(reaction, fontSize = 20.sp)
                 SwitchRow(T("Auto-mix (quiet mics are lowered, less noise and howling)", "தானியங்கி கலவை (மெல்லிய மைக்குகள் குறைக்கப்படும்)"), cfg.autoMix) { v -> ConfigRepo.update { it.copy(autoMix = v) } }
+                SwitchRow(T("Stage mode: only the called singer is heard", "மேடை முறை: அழைக்கப்பட்ட பாடகர் மட்டும் கேட்கும்"), stage) { stage = it; GroupHost.stage = it; if (!it) GroupHost.clearSolo() }
+                SwitchRow(T("Lock the room (no new guests)", "அறையைப் பூட்டு (புதிய விருந்தினர் இல்லை)"), locked) { locked = it; GroupHost.locked = it }
+                SliderRow(T("All guests volume", "அனைத்து விருந்தினர் ஒலி"), master, 0..200, "%") { master = it; GroupHost.masterPct = it }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { GroupHost.muteAll(true) }) { Text("🔇 " + T("Mute all", "அனைவரையும் மியூட்")) }
+                    OutlinedButton(onClick = { GroupHost.muteAll(false) }) { Text("🔊 " + T("Unmute all", "மியூட் நீக்கு")) }
+                }
                 if (singers.isEmpty()) Text(T("Waiting for singers to join...", "பாடகர்கள் சேரக் காத்திருக்கிறது..."))
                 singers.forEach { s ->
                     Column {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("🎤 ${s.name}", Modifier.weight(1f), fontWeight = FontWeight.Bold)
+                            Text("🎤 ${s.name}  " + qualityText(s.loss), Modifier.weight(1f), fontWeight = FontWeight.Bold)
+                            TextButton(onClick = { GroupHost.solo(s.id) }) { Text(if (s.solo) "⭐" else "☆") }
                             Switch(!s.muted, { on -> GroupHost.setMuted(s.id, !on) })
                             TextButton(onClick = { GroupHost.kick(s.id) }) { Text("✕") }
                         }
@@ -408,35 +527,54 @@ fun GroupTab() {
                         Slider(value = s.gainPct.toFloat(), onValueChange = { GroupHost.setGain(s.id, it.toInt()) }, valueRange = 0f..200f)
                     }
                 }
-                Text(T("Song requests from guests appear in 'Who sings next' on the Karaoke tab.", "விருந்தினர்களின் பாடல் கோரிக்கைகள் கரோக்கி தாவலில் 'அடுத்து யார் பாடுவது' என்பதில் தெரியும்."), style = MaterialTheme.typography.bodySmall)
+                Text(T("⭐ = solo (only this singer is heard). Song requests from guests appear in 'Who sings next' on the Karaoke tab.",
+                    "⭐ = தனிப்பாடல் (இந்த பாடகர் மட்டும் கேட்கும்). விருந்தினர்களின் கோரிக்கைகள் கரோக்கி தாவலில் 'அடுத்து யார் பாடுவது' என்பதில் தெரியும்."), style = MaterialTheme.typography.bodySmall)
                 Button(onClick = { MicService.send(ctx, MicService.ACTION_HOST_STOP) }) { Text("⏹ " + T("Stop hosting", "ஹோஸ்டிங் நிறுத்து")) }
             }
         }
 
         Expander("🎤 " + T("Join: I want to sing", "சேர்: நான் பாட விரும்புகிறேன்"), initiallyOpen = true) {
-            if (status == "idle" || status == "denied" || status == "lost") {
-                if (status == "denied") Text(T("Wrong PIN or the host refused.", "தவறான PIN அல்லது ஹோஸ்ட் மறுத்தது."), color = MaterialTheme.colorScheme.error)
-                if (status == "lost") Text(T("Connection lost.", "இணைப்பு துண்டிக்கப்பட்டது."), color = MaterialTheme.colorScheme.error)
+            if (status == "idle" || status == "denied") {
+                if (status == "denied") Text(T("Wrong PIN, room locked, or the host refused.", "தவறான PIN, அறை பூட்டப்பட்டது, அல்லது ஹோஸ்ட் மறுத்தது."), color = MaterialTheme.colorScheme.error)
                 OutlinedTextField(cfg.guestName, { v -> ConfigRepo.update { it.copy(guestName = v.take(24)) } }, label = { Text(T("Your name", "உங்கள் பெயர்")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Button(onClick = {
+                    scanQr(ctx) { raw ->
+                        val j = parseJoin(raw)
+                        if (j == null) toast(ctx, tr("This is not a TripMic QR code", "இது TripMic QR குறியீடு அல்ல"))
+                        else { host = j.first; joinPin = j.second; connect(j.first, j.second) }
+                    }
+                }) { Text("📷 " + T("Scan QR code", "QR குறியீட்டை ஸ்கேன் செய்")) }
+                Text(T("or type it:", "அல்லது தட்டச்சு செய்யுங்கள்:"), style = MaterialTheme.typography.bodySmall)
                 OutlinedTextField(joinPin, { joinPin = it.filter { c -> c.isDigit() }.take(6) }, label = { Text("PIN") }, singleLine = true)
                 if (found.isNotEmpty()) Text(T("Found on this Wi-Fi:", "இந்த Wi-Fi-யில் கிடைத்தவை:"))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     found.forEach { (n, ip) -> OutlinedButton(onClick = { host = ip }) { Text("$n ($ip)") } }
                 }
                 OutlinedTextField(host, { host = it.trim() }, label = { Text(T("Host address (e.g. 192.168.43.1)", "ஹோஸ்ட் முகவரி (எ.கா. 192.168.43.1)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                Button(enabled = host.isNotBlank() && joinPin.length >= 4, onClick = {
-                    ConfigRepo.update { it.copy(lastHost = host) }
-                    GroupGuest.status.value = "idle"
-                    MicService.send(ctx, MicService.ACTION_GUEST_JOIN, host = host, name = cfg.guestName.ifBlank { "Singer" }, pin = joinPin)
-                }) { Text(T("Connect", "இணை")) }
+                Button(enabled = host.isNotBlank() && joinPin.length >= 4, onClick = { connect(host, joinPin) }) { Text(T("Connect", "இணை")) }
             } else if (status == "connecting") {
                 Text(T("Connecting...", "இணைக்கிறது..."))
+            } else if (status == "lost") {
+                Text("⚠ " + T("Connection lost. Trying again...", "இணைப்பு துண்டிக்கப்பட்டது. மீண்டும் முயல்கிறது..."), color = MaterialTheme.colorScheme.error)
+                OutlinedButton(onClick = { MicService.send(ctx, MicService.ACTION_GUEST_LEAVE) }) { Text(T("Give up", "விடு")) }
             } else {
+                KeepAwake()
                 Text("✅ " + T("Connected. Sing into your phone: your voice is sent to the host's speaker.", "இணைக்கப்பட்டது. உங்கள் போனில் பாடுங்கள்: உங்கள் குரல் ஹோஸ்டின் ஸ்பீக்கருக்குச் செல்லும்."))
+                Text("📶 $rtt ms", style = MaterialTheme.typography.bodySmall)
                 LinearProgressIndicator(progress = { level }, modifier = Modifier.fillMaxWidth().height(10.dp))
                 SwitchRow(T("Mute my mic", "என் மைக்கை மியூட் செய்"), muted) { MicState.muted.value = it }
                 if (hostMuted) Text(T("The host has muted you.", "ஹோஸ்ட் உங்களை மியூட் செய்துள்ளார்."), color = MaterialTheme.colorScheme.error)
                 SliderRow(T("Mic volume", "மைக் ஒலியளவு"), cfg.micGainPct, 20..1000, "%") { v -> ConfigRepo.update { it.copy(micGainPct = v) } }
+                SwitchRow(T("Hear myself in my headphones (use headphones!)", "என் ஹெட்போனில் என்னைக் கேள் (ஹெட்போன் பயன்படுத்துங்கள்!)"), cfg.guestMonitor) { v -> ConfigRepo.update { it.copy(guestMonitor = v) } }
+                if (cfg.guestMonitor) {
+                    SliderRow(T("Headphone volume", "ஹெட்போன் ஒலி"), cfg.guestMonVol, 10..100, "%") { v -> ConfigRepo.update { it.copy(guestMonVol = v) } }
+                    Text(T("Changes apply the next time you join.", "மாற்றங்கள் அடுத்த முறை சேரும்போது செயல்படும்."), style = MaterialTheme.typography.bodySmall)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("\uD83D\uDC4F", "\uD83C\uDF89", "\uD83D\uDD25", "\u2764\uFE0F").forEach { e ->
+                        OutlinedButton(onClick = { GroupGuest.react(e) }) { Text(e, fontSize = 20.sp) }
+                    }
+                }
                 GuestLyrics()
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(request, { request = it }, label = { Text(T("Request a song", "பாடலைக் கோரு")) }, singleLine = true, modifier = Modifier.weight(1f))
