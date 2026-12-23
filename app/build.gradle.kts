@@ -10,9 +10,20 @@ android {
         applicationId = "com.tripmic.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 5
-        versionName = "2.1.0"
+        versionCode = 6
+        versionName = "2.1.1"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+    }
+    // One fixed signing key for every build, so a new APK can be installed over the old one
+    // (GitHub makes a new random debug key on each run, which causes "App not installed").
+    // This is a personal debug key, not for the Play Store.
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
     }
     buildTypes { release { isMinifyEnabled = false } }
     compileOptions {

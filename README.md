@@ -28,6 +28,11 @@ battery saver, backup and restore.
 **Setup wizard** on first run (language, permissions, lyrics access, offline voices, AIMP, mic test).
 **Widget** and **Quick Settings tile** (tap on/off, red while live) and a notification with *Stop mic* / *Silence all*.
 
+## v2.1.1
+
+* Fixed signing key: every build is now signed with the same key (`app/debug.keystore`), so each new APK installs over the previous one.
+  The first time you install this version, uninstall any older TripMic first (older builds were signed with a different random key).
+
 ## v2.1.0
 
 * **Join by QR code**: the host shows a QR code (and can share an invite); guests scan it in the app (Group > Join > Scan QR) or with the phone camera (tripmic:// link opens the app and connects).
