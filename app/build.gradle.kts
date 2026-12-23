@@ -10,8 +10,8 @@ android {
         applicationId = "com.tripmic.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 6
-        versionName = "2.1.1"
+        versionCode = 7
+        versionName = "2.1.2"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
     // One fixed signing key for every build, so a new APK can be installed over the old one
@@ -34,6 +34,11 @@ android {
     // use the NDK that the build machine already has (avoids a download that can fail)
     System.getenv("ANDROID_NDK_LATEST_HOME")?.substringAfterLast('/')?.takeIf { it.isNotBlank() }?.let { ndkVersion = it }
     buildFeatures { compose = true }
+}
+
+// Install test variant: store native libraries compressed (older style). Build with -PlegacyNative=true
+if (project.hasProperty("legacyNative")) {
+    android { packaging { jniLibs { useLegacyPackaging = true } } }
 }
 
 // AI noise remover (RNNoise, C). Build without it by adding -PnoNative=true; the app then uses the built-in noise remover.
