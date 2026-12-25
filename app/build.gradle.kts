@@ -10,8 +10,8 @@ android {
         applicationId = "com.tripmic.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 7
-        versionName = "2.1.2"
+        versionCode = 8
+        versionName = "2.1.3"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
     // One fixed signing key for every build, so a new APK can be installed over the old one

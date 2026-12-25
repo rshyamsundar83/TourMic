@@ -5,5 +5,5 @@ add_library(rnnoise_jni SHARED
     rnnoise/src/denoise.c rnnoise/src/kiss_fft.c rnnoise/src/pitch.c
     rnnoise/src/celt_lpc.c rnnoise/src/rnn.c rnnoise/src/rnn_data.c)
 target_include_directories(rnnoise_jni PRIVATE rnnoise/include rnnoise/src)
-target_compile_options(rnnoise_jni PRIVATE -O3 -ffast-math -DNDEBUG)
+target_compile_options(rnnoise_jni PRIVATE -O3 -DNDEBUG)
 target_link_libraries(rnnoise_jni m)
