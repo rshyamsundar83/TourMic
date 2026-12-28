@@ -92,10 +92,11 @@ internal fun LyricLine(line: LrcLine, current: Boolean, sizeSp: Int) {
         else -> if (current) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
     }
     Text(
-        body, color = base.copy(alpha = if (current) 1f else 0.6f),
-        fontSize = (if (current) sizeSp + 4 else sizeSp).sp,
+        body, color = base.copy(alpha = if (current) 1f else 0.5f),
+        fontSize = (if (current) sizeSp + 2 else (sizeSp - 4).coerceAtLeast(12)).sp,
+        lineHeight = ((if (current) sizeSp + 2 else (sizeSp - 4).coerceAtLeast(12)) * 1.3f).sp,
         fontWeight = if (current) FontWeight.Bold else FontWeight.Normal,
-        textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(vertical = if (current) 8.dp else 3.dp),
     )
 }
 
@@ -115,7 +116,8 @@ fun KaraokeTab() {
     var info by remember { mutableStateOf<PlayerBridge.Info?>(null) }
     var pinned by remember { mutableStateOf<String?>(null) }
     var text by remember { mutableStateOf("") }
-    var offset by remember { mutableIntStateOf(0) }
+    val msg by MicState.message.collectAsState()
+    val micSrc by MicState.micSource.collectAsState()
     var dialog by remember { mutableStateOf("") }
     var score by remember { mutableIntStateOf(0) }
     var listenerOk by remember { mutableStateOf(PlayerBridge.enabled(ctx)) }
@@ -145,14 +147,13 @@ fun KaraokeTab() {
     }
     LaunchedEffect(title) {
         text = if (title.isBlank()) "" else LyricsStore.load(ctx, title) ?: ""
-        offset = 0
         val isAd = title.contains("advert", ignoreCase = true)
         if (text.isEmpty() && title.isNotBlank() && !isAd && pinned == null &&
             ConfigRepo.config.value.autoFetch && tried.add(title)
         ) {
             fetching = true
             val a = info?.artist.orEmpty()
-            val r = withContext(Dispatchers.IO) { LyricsFinder.find(title, a) }
+            val r = withContext(Dispatchers.IO) { LyricsFinder.find(title, a, info?.durMs ?: 0L) }
             fetching = false
             if (r != null && title == (pinned ?: info?.title.orEmpty())) { LyricsStore.save(ctx, title, r); text = r }
         }
@@ -167,19 +168,34 @@ fun KaraokeTab() {
     val shown by produceState(initialValue = lines, lines, Triple(cfg.lyricView, srcLang, meanings)) {
         value = withContext(Dispatchers.Default) {
             when (cfg.lyricView) {
-                1 -> lines.map { LrcLine(it.t, tamilKeep(ctx, it.text, srcLang)) }
+                1 -> lines.map { LrcLine(it.t, tamilKeep(ctx, it.text, Script.lineLang(it.text, cfg.srcLang))) }
                 2 -> lines.mapIndexed { i, l -> LrcLine(l.t, meanings.getOrNull(i)?.takeIf { it.isNotBlank() } ?: l.text) }
                 else -> lines
             }
         }
     }
+    val anchors = remember(title) { mutableStateListOf<LyricSync.Anchor>() }
+    val startTranslate: () -> Unit = {
+        scope.launch {
+            translating = true
+            val acc = ArrayList<String>()
+            meanings = emptyList()
+            MeaningStore.translateAll(ctx, title, lines.map { it.text }, cfg.srcLang) { _, r -> acc.add(r); meanings = acc.toList() }
+            translating = false
+            if (acc.none { it.isNotBlank() }) toast(ctx, tr("Could not translate (", "மொழிபெயர்க்க முடியவில்லை (") + Translate.lastError + tr("). Check internet, or download language packs in Settings.", "). இணையத்தை சரிபார்க்கவும் அல்லது அமைப்புகளில் மொழித் தொகுப்புகளைப் பதிவிறக்கவும்."))
+        }
+    }
+    // translated views translate by themselves (fast, several lines at once)
+    LaunchedEffect(lines, cfg.lyricView) {
+        if (cfg.autoTranslate && cfg.lyricView >= 2 && meanings.isEmpty() && lines.isNotEmpty() && title.isNotBlank() && !translating) startTranslate()
+    }
     LaunchedEffect(lines) { KSession.hits = BooleanArray(lines.size) }
     val synced = lines.isNotEmpty() && lines[0].t >= 0
-    val pos = (info?.posMs ?: 0L) + offset
+    val pos = (info?.posMs ?: 0L) + cfg.lyricOffsetMs
     val idx = when {
         lines.isEmpty() -> -1
         synced -> lines.indexOfLast { it.t <= pos }
-        else -> (pos / (cfg.secPerLine * 1000L)).toInt().coerceIn(0, lines.size - 1)
+        else -> LyricSync.index(pos, lines.size, info?.durMs ?: 0L, anchors, cfg.secPerLine)
     }
     val loud = live && level > 0.25f
     LaunchedEffect(idx, loud) {
@@ -255,7 +271,7 @@ fun KaraokeTab() {
         )
     }
 
-    wordCard?.let { WordCardDialog(it, srcLang) { wordCard = null } }
+    wordCard?.let { WordCardDialog(it, Script.lineLang(it, cfg.srcLang)) { wordCard = null } }
     if (fullLyrics) FullLyricsDialog(shown, idx) { fullLyrics = false }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -284,8 +300,8 @@ fun KaraokeTab() {
 
         // ---- lyrics ----
         val ls = rememberLazyListState()
-        LaunchedEffect(idx) { if (idx >= 0) ls.animateScrollToItem((idx - 1).coerceAtLeast(0)) }
-        Box(Modifier.fillMaxWidth().height(300.dp).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.surfaceVariant)) {
+        LaunchedEffect(idx) { if (idx >= 0) ls.animateScrollToItem(idx, -(ls.layoutInfo.viewportSize.height / 3)) }
+        Box(Modifier.fillMaxWidth().height(340.dp).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.surfaceVariant)) {
             if (lines.isEmpty()) {
                 Text(if (fetching) T("Searching for lyrics...", "வரிகளைத் தேடுகிறது...") else T("No lyrics yet. Paste, import, or fetch them below.", "இன்னும் வரிகள் இல்லை. கீழே ஒட்டவும், இறக்குமதி செய்யவும் அல்லது பெறவும்."),
                     Modifier.align(Alignment.Center).padding(16.dp), textAlign = TextAlign.Center)
@@ -312,8 +328,9 @@ fun KaraokeTab() {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             OutlinedButton(onClick = { ConfigRepo.update { it.copy(fontSp = (it.fontSp - 2).coerceAtLeast(14)) } }) { Text("A−") }
             OutlinedButton(onClick = { ConfigRepo.update { it.copy(fontSp = (it.fontSp + 2).coerceAtMost(48)) } }) { Text("A+") }
-            OutlinedButton(onClick = { offset -= 500 }) { Text("⏪ 0.5s") }
-            OutlinedButton(onClick = { offset += 500 }) { Text("0.5s ⏩") }
+            OutlinedButton(onClick = { ConfigRepo.update { it.copy(lyricOffsetMs = it.lyricOffsetMs - 250) } }) { Text("⏪ 0.25s") }
+            OutlinedButton(onClick = { ConfigRepo.update { it.copy(lyricOffsetMs = it.lyricOffsetMs + 250) } }) { Text("0.25s ⏩") }
+            if (cfg.lyricOffsetMs != 0) OutlinedButton(onClick = { ConfigRepo.update { it.copy(lyricOffsetMs = 0) } }) { Text("${cfg.lyricOffsetMs / 1000f}s ✕") }
             OutlinedButton(onClick = { fullLyrics = true }) { Text("⛶ " + T("Full screen", "முழுத்திரை")) }
             OutlinedButton(onClick = { dialog = "edit" }) { Text("✎ " + T("Paste/Edit", "ஒட்டு/திருத்து")) }
             OutlinedButton(onClick = { importer.launch(arrayOf("*/*")) }) { Text("📂 " + T("Import", "இறக்குமதி")) }
@@ -321,7 +338,7 @@ fun KaraokeTab() {
                 toast(ctx, tr("Searching online...", "இணையத்தில் தேடுகிறது..."))
                 val a = info?.artist.orEmpty()
                 scope.launch {
-                    val r = withContext(Dispatchers.IO) { LyricsFinder.find(title, a) }
+                    val r = withContext(Dispatchers.IO) { LyricsFinder.find(title, a, info?.durMs ?: 0L) }
                     if (r != null) { LyricsStore.save(ctx, title, r); text = r } else toast(ctx, tr("Not found (needs internet)", "கிடைக்கவில்லை (இணையம் தேவை)"))
                 }
             }) { Text("🌐 " + T("Fetch online", "இணையத்தில் பெறு")) }
@@ -333,20 +350,24 @@ fun KaraokeTab() {
         Text(T("Show lyrics as (tap any line for its meaning)", "வரிகளைக் காட்டு (பொருளுக்கு எந்த வரியையும் தொடவும்)"), style = MaterialTheme.typography.bodySmall)
         Choice(cfg.lyricView, listOf(0 to T("Original", "மூலம்"), 1 to T("Tamil letters", "தமிழ் எழுத்தில்"), 2 to T("Tamil meaning", "தமிழ் பொருள்"), 3 to T("Both", "இரண்டும்"))) { v -> ConfigRepo.update { it.copy(lyricView = v) } }
         if (cfg.lyricView >= 2 && lines.isNotEmpty() && title.isNotBlank()) {
-            Button(enabled = !translating, onClick = {
-                scope.launch {
-                    translating = true
-                    val acc = ArrayList<String>()
-                    meanings = emptyList()
-                    MeaningStore.translateAll(ctx, title, lines.map { it.text }, srcLang) { _, r -> acc.add(r); meanings = acc.toList() }
-                    translating = false
-                    if (acc.none { it.isNotBlank() }) toast(ctx, tr("Could not translate. Check internet or download language packs in Settings.", "மொழிபெயர்க்க முடியவில்லை. இணையம் அல்லது மொழித் தொகுப்பை சரிபார்க்கவும்."))
-                }
-            }) { Text(if (translating) T("Translating...", "மொழிபெயர்க்கிறது...") + " ${meanings.size}/${lines.size}" else "🌐 " + T("Translate lyrics to Tamil", "வரிகளை தமிழுக்கு மொழிபெயர்")) }
+            Button(enabled = !translating, onClick = { startTranslate() }) { Text(if (translating) T("Translating...", "மொழிபெயர்க்கிறது...") + " ${meanings.size}/${lines.size}" else "🌐 " + T("Translate lyrics to Tamil", "வரிகளை தமிழுக்கு மொழிபெயர்")) }
         }
+        Text(T("Language of the English-letter lines (Indian scripts are detected by themselves)", "ஆங்கில எழுத்து வரிகளின் மொழி (இந்திய எழுத்துகள் தானாக அறியப்படும்)"), style = MaterialTheme.typography.bodySmall)
         Choice(cfg.srcLang, listOf("auto" to T("Auto", "தானாக")) + Script.speakable) { v -> ConfigRepo.update { it.copy(srcLang = v) } }
         if (!synced && lines.isNotEmpty()) {
-            SliderRow(T("Seconds per line (plain lyrics)", "ஒரு வரிக்கு விநாடிகள் (சாதாரண வரிகள்)"), cfg.secPerLine, 1..12, " s") { v -> ConfigRepo.update { it.copy(secPerLine = v) } }
+            Text(T("These lyrics have no timing. Each time the next line starts in the song, tap 'Next line starts now' (3 or 4 taps are enough). Then save.",
+                "இந்த வரிகளுக்கு நேரம் இல்லை. பாடலில் அடுத்த வரி தொடங்கும்போது 'அடுத்த வரி இப்போது' தொடவும் (3 அல்லது 4 முறை போதும்). பிறகு சேமிக்கவும்."), style = MaterialTheme.typography.bodySmall)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Button(onClick = { anchors.add(LyricSync.Anchor((idx + 1).coerceAtMost(lines.size - 1), pos)) }) { Text("⏭ " + T("Next line starts now", "அடுத்த வரி இப்போது")) }
+                OutlinedButton(onClick = { anchors.add(LyricSync.Anchor((idx - 1).coerceAtLeast(0), pos)) }) { Text("⏮ " + T("Back one line", "ஒரு வரி பின்னே")) }
+                OutlinedButton(onClick = { anchors.clear() }) { Text(T("Reset", "மீட்டமை")) }
+                OutlinedButton(enabled = anchors.size >= 2 && title.isNotBlank(), onClick = {
+                    val times = LyricSync.times(lines.size, info?.durMs ?: 0L, anchors.toList(), cfg.secPerLine)
+                    val out = Lrc.toLrc(title, lines.mapIndexed { i, l -> LrcLine(times[i], l.text) })
+                    LyricsStore.save(ctx, title, out); text = out; anchors.clear()
+                    toast(ctx, tr("Saved. These lyrics are now synced.", "சேமிக்கப்பட்டது. இந்த வரிகள் இப்போது ஒத்திசைந்தவை."))
+                }) { Text("💾 " + T("Save as synced", "ஒத்திசைவாகச் சேமி")) }
+            }
         }
 
         // ---- mic ----
@@ -354,6 +375,9 @@ fun KaraokeTab() {
             Column(Modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 TalkButton(Trigger.TOGGLE, live, 130)
                 LinearProgressIndicator(progress = { level }, modifier = Modifier.fillMaxWidth().height(8.dp))
+                if (live) Text("🎙 " + T("Mic is on", "மைக் இயங்குகிறது") + if (micSrc.isNotBlank()) " ($micSrc)" else "", style = MaterialTheme.typography.bodySmall)
+                msg?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                Text(T("Lag? A wired connection or the phone speaker has the least delay; Bluetooth adds 150-300 ms (see Self-test below).", "தாமதமா? வயர் இணைப்பு அல்லது போன் ஸ்பீக்கரில் தாமதம் குறைவு; புளூடூத் 150-300 ms சேர்க்கும் (கீழே சுய-சோதனையைப் பார்க்கவும்)."), style = MaterialTheme.typography.bodySmall)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = { MicState.recording.value = !rec },
@@ -415,6 +439,8 @@ fun KaraokeTab() {
         }
 
         // ---- recordings ----
+        DiagCard()
+
         Expander("🎧 " + T("My recordings", "என் பதிவுகள்")) {
             var bump by remember { mutableIntStateOf(0) }
             val files = remember(recTick, bump) { recordingsDir(ctx).listFiles()?.sortedByDescending { it.lastModified() } ?: emptyList() }

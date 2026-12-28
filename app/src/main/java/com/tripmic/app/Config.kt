@@ -95,6 +95,9 @@ data class Config(
     val guestMonitor: Boolean = false,   // guest hears their own voice in their headphones
     val guestMonVol: Int = 70,
     val keepAwake: Boolean = true,
+    val lyricOffsetMs: Int = 0,           // shifts the lyrics (negative = later), e.g. to match Bluetooth delay
+    val autoTranslate: Boolean = true,    // translate lyrics by itself when a translated view is chosen
+    val offlineOnly: Boolean = false,     // never use the internet for translation
     val aec: Boolean = false,          // echo canceller (experimental)
     val roomNotches: String = "",      // from the room check: "freq:gain;freq:gain"
     val roomSafe: Int = 0,             // safe total mic gain x100 from the room check (0 = not measured)
@@ -125,6 +128,7 @@ object MicState {
     val appDelayMs = MutableStateFlow(0)
     val calibrating = MutableStateFlow(false)
     val singing = MutableStateFlow(false)
+    val micSource = MutableStateFlow("")
     val calibProgress = MutableStateFlow(0f)
 }
 
@@ -165,7 +169,7 @@ object ConfigRepo {
             Mode.BUS -> c.copy(mode = m, trigger = Trigger.TOGGLE, duck = DuckMode.DUCK, reverbPct = 0, fx = Fx.NONE,
                 gateOn = true, noiseSuppress = false, guard = Guard.STRONG, hangMs = 900)
             Mode.KARAOKE -> c.copy(mode = m, trigger = Trigger.TOGGLE, duck = DuckMode.NONE, reverbPct = 25,
-                gateOn = true, noiseSuppress = false, latency = Latency.LOWEST)
+                gateOn = false, noiseSuppress = false, noiseRed = 0, aiNoise = false, aec = false, latency = Latency.LOWEST)
         }
     }
 
@@ -216,21 +220,22 @@ object ConfigRepo {
             ttsTreble = p.getInt("ttsTreble", d.ttsTreble), ttsReverb = p.getInt("ttsReverb", d.ttsReverb), ttsVoices = p.getString("ttsVoices", d.ttsVoices) ?: "",
             lyricView = p.getInt("lyricView", d.lyricView), srcLang = p.getString("srcLang", d.srcLang) ?: "auto", guestName = p.getString("guestName", d.guestName) ?: "",
             lastHost = p.getString("lastHost", d.lastHost) ?: "", autoMix = p.getBoolean("autoMix", d.autoMix), headsetKey = p.getBoolean("headsetKey", d.headsetKey),
-            guestMonitor = p.getBoolean("guestMonitor", d.guestMonitor), guestMonVol = p.getInt("guestMonVol", d.guestMonVol), keepAwake = p.getBoolean("keepAwake", d.keepAwake), aec = p.getBoolean("aec", d.aec),
+            guestMonitor = p.getBoolean("guestMonitor", d.guestMonitor), guestMonVol = p.getInt("guestMonVol", d.guestMonVol), keepAwake = p.getBoolean("keepAwake", d.keepAwake),
+            lyricOffsetMs = p.getInt("lyricOffsetMs", d.lyricOffsetMs), autoTranslate = p.getBoolean("autoTranslate", d.autoTranslate), offlineOnly = p.getBoolean("offlineOnly", d.offlineOnly), aec = p.getBoolean("aec", d.aec),
             roomNotches = p.getString("roomNotches", d.roomNotches) ?: "", roomSafe = p.getInt("roomSafe", d.roomSafe), roomOut = p.getString("roomOut", d.roomOut) ?: "", antiHowlHz = p.getInt("antiHowlHz", d.antiHowlHz),
             ttsLoud = p.getInt("ttsLoud", d.ttsLoud), keepBt = p.getBoolean("keepBt", d.keepBt), playerPkg = p.getString("playerPkg", d.playerPkg) ?: d.playerPkg,
             phrases = p.phraseList("phrases", d.phrases), names = p.strList("names", d.names),
             favs = p.strList("favs", d.favs), recents = p.strList("recents", d.recents),
         )
         // v3: noise removal, anti-feedback and louder announcements for existing installs
-        if (p.getInt("ver", 1) < 3) {
-            val m = loaded.copy(micGainPct = 100, noiseSuppress = false, limitPct = 100, loudness = 2, clarity = true,
-                highPassHz = 140, gateOn = true, noiseRed = 1, antiHowlHz = 3, ttsLoud = 1, keepBt = true)
-            save(m)
-            prefs.edit().putInt("ver", 3).apply()
-            return m
-        }
-        return loaded
+        val ver = p.getInt("ver", 1)
+        var cur = loaded
+        if (ver < 3) cur = cur.copy(micGainPct = 100, noiseSuppress = false, limitPct = 100, loudness = 2, clarity = true,
+            highPassHz = 140, gateOn = true, noiseRed = 1, antiHowlHz = 3, ttsLoud = 1, keepBt = true)
+        // v4: singing must not be gated or "denoised" (the AI noise remover treats sung notes as noise)
+        if (ver < 4 && cur.mode == Mode.KARAOKE) cur = cur.copy(gateOn = false, noiseRed = 0, aiNoise = false, aec = false)
+        if (ver < 4) { save(cur); prefs.edit().putInt("ver", 4).apply() }
+        return cur
     }
 
     private fun save(c: Config) {
@@ -251,7 +256,7 @@ object ConfigRepo {
             .putBoolean("aiNoise", c.aiNoise).putString("voiceOut", c.voiceOut).putString("annOut", c.annOut).putString("monitorOut", c.monitorOut)
             .putInt("monitorVol", c.monitorVol).putInt("ttsPitch", c.ttsPitch).putInt("ttsBass", c.ttsBass).putInt("ttsTreble", c.ttsTreble).putInt("ttsReverb", c.ttsReverb)
             .putString("ttsVoices", c.ttsVoices).putInt("lyricView", c.lyricView).putString("srcLang", c.srcLang).putString("guestName", c.guestName)
-            .putString("lastHost", c.lastHost).putBoolean("autoMix", c.autoMix).putBoolean("headsetKey", c.headsetKey).putBoolean("guestMonitor", c.guestMonitor).putInt("guestMonVol", c.guestMonVol).putBoolean("keepAwake", c.keepAwake).putBoolean("aec", c.aec).putString("roomNotches", c.roomNotches).putInt("roomSafe", c.roomSafe).putString("roomOut", c.roomOut)
+            .putString("lastHost", c.lastHost).putBoolean("autoMix", c.autoMix).putBoolean("headsetKey", c.headsetKey).putBoolean("guestMonitor", c.guestMonitor).putInt("guestMonVol", c.guestMonVol).putBoolean("keepAwake", c.keepAwake).putInt("lyricOffsetMs", c.lyricOffsetMs).putBoolean("autoTranslate", c.autoTranslate).putBoolean("offlineOnly", c.offlineOnly).putBoolean("aec", c.aec).putString("roomNotches", c.roomNotches).putInt("roomSafe", c.roomSafe).putString("roomOut", c.roomOut)
             .putInt("noiseRed", c.noiseRed).putInt("antiHowlHz", c.antiHowlHz).putInt("ttsLoud", c.ttsLoud).putBoolean("keepBt", c.keepBt).putBoolean("autoFetch", c.autoFetch).putString("playerPkg", c.playerPkg)
             .putString("phrases", ph.toString())
             .putString("names", JSONArray(c.names).toString())

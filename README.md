@@ -28,6 +28,15 @@ battery saver, backup and restore.
 **Setup wizard** on first run (language, permissions, lyrics access, offline voices, AIMP, mic test).
 **Widget** and **Quick Settings tile** (tap on/off, red while live) and a notification with *Stop mic* / *Silence all*.
 
+## v2.2.0
+
+* **Mic in karaoke fixed**: tested on a simulated sung note, the old karaoke settings (noise gate + noise remover) cut it by 10.6 dB. Karaoke now passes your voice through almost untouched (-0.4 dB). The app also tries every microphone mode a phone offers until one opens, and shows why if none does.
+* **Self-test** (Settings, and in the Karaoke tab): permissions, which mic modes open, outputs, voices, player, translation; mic level meter; speaker beep; **measures the real delay** and can shift the lyrics to match what you hear; copy/share report.
+* **Lyrics**: centred current line, smaller surrounding lines, big readable layout. Plain lyrics can be timed with a few taps ("Next line starts now") and saved as synced. Synced lyrics are matched to the song length. Timing offset is remembered.
+* **Translation**: much faster (several lines in parallel) and better (web first, second web service, offline backup), automatic when a translated view is chosen, answers that are not really translated are rejected, results saved. The chosen language only matters for English-letter lines; Indian scripts are detected per line.
+* **Group**: the host controls each singer's sound (volume, mute, solo, reverb, bass, treble) and each guest's microphone settings (sensitivity, loudness, noise reduction).
+* Unit tests and a full test plan in `docs/TEST_PLAN.md`.
+
 ## v2.1.1
 
 * Fixed signing key: every build is now signed with the same key (`app/debug.keystore`), so each new APK installs over the previous one.

@@ -52,3 +52,18 @@ jobs:
           name: TripMic-${{ matrix.variant }}
           path: out/*.apk
           if-no-files-found: error
+
+  # logic tests (lyrics timing, languages, translation checks, ...). Runs next to the build; does not block the APK.
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Unit tests
+        run: gradle testDebugUnitTest --no-daemon --console=plain -PnoNative=true

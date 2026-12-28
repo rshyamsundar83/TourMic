@@ -81,19 +81,15 @@ class MicEngine(
             }
 
             val minRec = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            val r = AudioRecord.Builder()
-                .setAudioSource(when {
-                    cfg.systemAec -> MediaRecorder.AudioSource.VOICE_COMMUNICATION
-                    Build.VERSION.SDK_INT >= 29 -> MediaRecorder.AudioSource.VOICE_PERFORMANCE
-                    else -> MediaRecorder.AudioSource.MIC
-                })
-                .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(sr).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build())
-                .setBufferSizeInBytes(maxOf(minRec, chunk * 4)).build()
-            rec = r
-            if (r.state != AudioRecord.STATE_INITIALIZED) {
-                MicState.message.value = tr("Could not open the microphone", "மைக்கை திறக்க முடியவில்லை"); return
+            val opened = MicSourceFinder.open(sr, maxOf(minRec, chunk * 4), MicSourceFinder.sources(cfg.systemAec))
+            if (opened == null) {
+                MicState.message.value = tr("Could not open the microphone. Close other apps that use the mic (calls, recorders) and try again.",
+                    "மைக்கை திறக்க முடியவில்லை. மைக்கைப் பயன்படுத்தும் பிற செயலிகளை (அழைப்பு, ரெக்கார்டர்) மூடி மீண்டும் முயற்சிக்கவும்.")
+                return
             }
+            val r = opened.first
+            rec = r
+            MicState.micSource.value = MicSourceFinder.name(opened.second)
             dev?.let { r.setPreferredDevice(it) }
             if (cfg.systemAec && AcousticEchoCanceler.isAvailable()) aec = AcousticEchoCanceler.create(r.audioSessionId)?.also { it.enabled = true }
             if (cfg.noiseSuppress && NoiseSuppressor.isAvailable()) ns = NoiseSuppressor.create(r.audioSessionId)?.also { it.enabled = true }

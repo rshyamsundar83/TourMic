@@ -28,13 +28,11 @@ class SingerEngine(private val ctx: Context) {
         var mon: AudioTrack? = null
         try {
             val min = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            val r = AudioRecord.Builder()
-                .setAudioSource(if (Build.VERSION.SDK_INT >= 29) MediaRecorder.AudioSource.VOICE_PERFORMANCE else MediaRecorder.AudioSource.MIC)
-                .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(sr)
-                    .setChannelMask(AudioFormat.CHANNEL_IN_MONO).build())
-                .setBufferSizeInBytes(maxOf(min, frame * 8)).build()
+            val opened = MicSourceFinder.open(sr, maxOf(min, frame * 8), MicSourceFinder.sources(false))
+            if (opened == null) { MicState.message.value = tr("Could not open the microphone", "மைக்கை திறக்க முடியவில்லை"); return }
+            val r = opened.first
             rec = r
-            if (r.state != AudioRecord.STATE_INITIALIZED) { MicState.message.value = tr("Could not open the microphone", "மைக்கை திறக்க முடியவில்லை"); return }
+            MicState.micSource.value = MicSourceFinder.name(opened.second)
             val c = VoiceChain(sr, frame).also { chain = it; it.setGuard(Guard.OFF); it.setShiftHz(0) }
             val inBuf = ShortArray(frame)
             val outBuf = ShortArray(frame)
@@ -61,7 +59,12 @@ class SingerEngine(private val ctx: Context) {
                     got += n
                 }
                 if (got < frame) continue
-                c.process(inBuf, frame, outBuf, ConfigRepo.config.value, 1f, false)
+                var cc = ConfigRepo.config.value
+                val rg = GroupGuest.remoteGain; val rl = GroupGuest.remoteLoud; val rn = GroupGuest.remoteNoise
+                if (rg > 0) cc = cc.copy(micGainPct = rg)          // the host controls this phone's mic
+                if (rl >= 0) cc = cc.copy(loudness = rl)
+                if (rn >= 0) cc = cc.copy(aiNoise = rn == 2, noiseRed = if (rn == 1) 1 else 0)
+                c.process(inBuf, frame, outBuf, cc, 1f, false)
                 if (!MicState.muted.value && !GroupGuest.hostMuted.value) GroupGuest.sendAudio(outBuf)
                 mon?.let { m ->
                     val v = ConfigRepo.config.value.guestMonVol / 100f

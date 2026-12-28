@@ -5,7 +5,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.os.BatteryManager
+import android.os.Build
 import androidx.core.content.ContextCompat
 import java.io.File
 import java.io.RandomAccessFile
@@ -53,5 +57,42 @@ class WavWriter private constructor(private val f: RandomAccessFile, private val
             val name = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".wav"
             return WavWriter(RandomAccessFile(File(recordingsDir(ctx), name), "rw"), sr)
         }
+    }
+}
+
+/** Phones differ in which microphone "source" they accept; try them in order until one opens. */
+object MicSourceFinder {
+    fun sources(systemAec: Boolean): List<Int> {
+        val l = ArrayList<Int>()
+        if (systemAec) l.add(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+        if (Build.VERSION.SDK_INT >= 29) l.add(MediaRecorder.AudioSource.VOICE_PERFORMANCE)
+        l.add(MediaRecorder.AudioSource.MIC)
+        l.add(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+        if (Build.VERSION.SDK_INT >= 24) l.add(MediaRecorder.AudioSource.UNPROCESSED)
+        l.add(MediaRecorder.AudioSource.CAMCORDER)
+        return l
+    }
+
+    fun name(src: Int) = when (src) {
+        MediaRecorder.AudioSource.MIC -> "MIC"
+        MediaRecorder.AudioSource.CAMCORDER -> "CAMCORDER"
+        MediaRecorder.AudioSource.VOICE_RECOGNITION -> "VOICE_RECOGNITION"
+        MediaRecorder.AudioSource.VOICE_COMMUNICATION -> "VOICE_COMMUNICATION"
+        MediaRecorder.AudioSource.UNPROCESSED -> "UNPROCESSED"
+        10 -> "VOICE_PERFORMANCE"
+        else -> "source $src"
+    }
+
+    fun tryOpen(sr: Int, bytes: Int, src: Int): AudioRecord? = try {
+        val r = AudioRecord.Builder().setAudioSource(src)
+            .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(sr).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build())
+            .setBufferSizeInBytes(bytes).build()
+        if (r.state == AudioRecord.STATE_INITIALIZED) r else { r.release(); null }
+    } catch (e: Exception) { null }
+
+    /** First source that opens: (record, source). */
+    fun open(sr: Int, bytes: Int, list: List<Int>): Pair<AudioRecord, Int>? {
+        for (s in list) { val r = tryOpen(sr, bytes, s); if (r != null) return r to s }
+        return null
     }
 }

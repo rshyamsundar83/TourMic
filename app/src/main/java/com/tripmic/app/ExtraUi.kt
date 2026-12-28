@@ -1,10 +1,14 @@
 package com.tripmic.app
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -525,6 +529,19 @@ fun GroupTab() {
                         }
                         LinearProgressIndicator(progress = { s.level }, modifier = Modifier.fillMaxWidth().height(6.dp))
                         Slider(value = s.gainPct.toFloat(), onValueChange = { GroupHost.setGain(s.id, it.toInt()) }, valueRange = 0f..200f)
+                        var open by remember(s.id) { mutableStateOf(false) }
+                        TextButton(onClick = { open = !open }) { Text("⚙ " + T("Settings for ", "அமைப்புகள்: ") + s.name + if (open) "  ▲" else "  ▼") }
+                        if (open) {
+                            SliderRow(T("Reverb", "எதிரொலி"), s.reverb, 0..100, "%") { GroupHost.setTone(s.id, it, s.bass, s.treble) }
+                            SliderRow(T("Bass", "பேஸ்"), s.bass, -6..9, " dB") { GroupHost.setTone(s.id, s.reverb, it, s.treble) }
+                            SliderRow(T("Treble", "ட்ரெபிள்"), s.treble, -6..9, " dB") { GroupHost.setTone(s.id, s.reverb, s.bass, it) }
+                            Text(T("Their phone's microphone (you control it from here)", "அவர்கள் போனின் மைக் (இங்கிருந்து கட்டுப்படுத்தலாம்)"), fontWeight = FontWeight.Bold)
+                            SliderRow(T("Mic sensitivity", "மைக் உணர்திறன்"), if (s.rGain > 0) s.rGain else 100, 20..1000, "%") { GroupHost.setRemote(s.id, it, s.rLoud, s.rNoise) }
+                            Text(T("Loudness", "ஒலி அளவு"))
+                            Choice(s.rLoud, listOf(-1 to T("Their own", "அவர்களுடையது"), 0 to T("Off", "இல்லை"), 1 to T("Medium", "நடுத்தரம்"), 2 to T("High", "அதிகம்"), 3 to T("Max", "மிக அதிகம்"))) { GroupHost.setRemote(s.id, s.rGain, it, s.rNoise) }
+                            Text(T("Noise reduction", "இரைச்சல் குறைப்பு"))
+                            Choice(s.rNoise, listOf(-1 to T("Their own", "அவர்களுடையது"), 0 to T("Off", "இல்லை"), 1 to T("Normal", "சாதாரண"), 2 to "AI")) { GroupHost.setRemote(s.id, s.rGain, s.rLoud, it) }
+                        }
                     }
                 }
                 Text(T("⭐ = solo (only this singer is heard). Song requests from guests appear in 'Who sings next' on the Karaoke tab.",
@@ -564,6 +581,8 @@ fun GroupTab() {
                 LinearProgressIndicator(progress = { level }, modifier = Modifier.fillMaxWidth().height(10.dp))
                 SwitchRow(T("Mute my mic", "என் மைக்கை மியூட் செய்"), muted) { MicState.muted.value = it }
                 if (hostMuted) Text(T("The host has muted you.", "ஹோஸ்ட் உங்களை மியூட் செய்துள்ளார்."), color = MaterialTheme.colorScheme.error)
+                val hostCtl by GroupGuest.hostControls.collectAsState()
+                if (hostCtl) Text("🎛 " + T("The host is controlling your mic settings.", "ஹோஸ்ட் உங்கள் மைக் அமைப்புகளைக் கட்டுப்படுத்துகிறார்."), style = MaterialTheme.typography.bodySmall)
                 SliderRow(T("Mic volume", "மைக் ஒலியளவு"), cfg.micGainPct, 20..1000, "%") { v -> ConfigRepo.update { it.copy(micGainPct = v) } }
                 SwitchRow(T("Hear myself in my headphones (use headphones!)", "என் ஹெட்போனில் என்னைக் கேள் (ஹெட்போன் பயன்படுத்துங்கள்!)"), cfg.guestMonitor) { v -> ConfigRepo.update { it.copy(guestMonitor = v) } }
                 if (cfg.guestMonitor) {
@@ -581,6 +600,62 @@ fun GroupTab() {
                     Button(enabled = request.isNotBlank(), onClick = { GroupGuest.sendRequest(request.trim()); request = "" }) { Text(T("Send", "அனுப்பு")) }
                 }
                 Button(onClick = { MicService.send(ctx, MicService.ACTION_GUEST_LEAVE) }) { Text(T("Leave", "வெளியேறு")) }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Self-test
+
+@Composable
+fun DiagCard() {
+    val ctx = LocalContext.current
+    val h = remember { Handler(Looper.getMainLooper()) }
+    val lines = remember { mutableStateListOf<String>() }
+    var running by remember { mutableStateOf(false) }
+    var report by remember { mutableStateOf("") }
+    var lag by remember { mutableStateOf<Int?>(null) }
+    var lagBusy by remember { mutableStateOf(false) }
+    var lagDone by remember { mutableStateOf(false) }
+    val live by MicState.running.collectAsState()
+    val level by MicState.level.collectAsState()
+    Expander("🩺 " + T("Self-test (mic, speaker, delay)", "சுய-சோதனை (மைக், ஸ்பீக்கர், தாமதம்)")) {
+        Text(T("Checks permissions, which microphone modes open on this phone, outputs, voices, player and translation. If something does not work, run this and send me the copied report.",
+            "அனுமதிகள், இந்த போனில் எந்த மைக் முறைகள் திறக்கின்றன, வெளியீடுகள், குரல்கள், பிளேயர், மொழிபெயர்ப்பு ஆகியவற்றைச் சரிபார்க்கும். ஏதாவது வேலை செய்யவில்லை என்றால் இதை இயக்கி நகலெடுத்த அறிக்கையை அனுப்புங்கள்."), style = MaterialTheme.typography.bodySmall)
+        Button(enabled = !running, onClick = {
+            running = true; lines.clear(); report = ""
+            Diag.runSelfTest(ctx, { l -> h.post { lines.add(l) } }, { r -> h.post { report = r; running = false } })
+        }) { Text(if (running) T("Testing...", "சோதிக்கிறது...") else "▶ " + T("Run self-test", "சுய-சோதனையை இயக்கு")) }
+        lines.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+        if (report.isNotBlank()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = {
+                    ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("TripMic report", report))
+                    toast(ctx, tr("Report copied", "அறிக்கை நகலெடுக்கப்பட்டது"))
+                }) { Text("📋 " + T("Copy report", "அறிக்கையை நகலெடு")) }
+                OutlinedButton(onClick = {
+                    val i = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, report)
+                    ctx.startActivity(Intent.createChooser(i, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }) { Text("📤 " + T("Share", "பகிர்")) }
+            }
+        }
+        Text(T("Microphone level", "மைக் அளவு"), fontWeight = FontWeight.Bold)
+        Button(onClick = { MicService.send(ctx, MicService.ACTION_TOGGLE) }) { Text(if (live) "⏹ " + T("Stop mic test", "மைக் சோதனையை நிறுத்து") else "🎤 " + T("Start mic test (speak and watch the bar)", "மைக் சோதனையைத் தொடங்கு (பேசி பாரைப் பாருங்கள்)")) }
+        LinearProgressIndicator(progress = { level }, modifier = Modifier.fillMaxWidth().height(10.dp))
+        OutlinedButton(onClick = { Chime.play() }) { Text("🔊 " + T("Speaker beep", "ஸ்பீக்கர் ஒலி")) }
+        Text(T("Delay between playing a sound and hearing it back", "ஒலி இயக்கி மீண்டும் கேட்பதற்கான தாமதம்"), fontWeight = FontWeight.Bold)
+        Button(enabled = !lagBusy, onClick = {
+            lagBusy = true; lag = null; lagDone = false
+            Thread { val r = Diag.lagTest(ctx); h.post { lag = r; lagBusy = false; lagDone = true } }.start()
+        }) { Text("⏱ " + if (lagBusy) T("Listening for clicks...", "கிளிக் ஒலிகளைக் கேட்கிறது...") else T("Measure delay (put the phone near the speaker)", "தாமதத்தை அளவிடு (போனை ஸ்பீக்கர் அருகே வைக்கவும்)")) }
+        if (lagDone) {
+            val v = lag
+            if (v == null) Text(T("No click heard. Raise the volume, put the phone next to the speaker, stay quiet, and try again.", "கிளிக் ஒலி கேட்கவில்லை. ஒலியை உயர்த்தி, போனை ஸ்பீக்கர் அருகே வைத்து, அமைதியாக இருந்து மீண்டும் முயலுங்கள்."))
+            else {
+                Text("⏱ $v ms  -  " + when { v <= 80 -> T("excellent (wired or phone speaker)", "மிக நன்று (வயர் அல்லது போன் ஸ்பீக்கர்)"); v <= 160 -> T("good", "நன்று"); else -> T("high: typical for Bluetooth, cannot be removed by any app", "அதிகம்: புளூடூத்துக்கு இயல்பு, எந்த செயலியாலும் நீக்க முடியாது") }, fontSize = 16.sp)
+                Button(onClick = { ConfigRepo.update { it.copy(lyricOffsetMs = -(v - 40).coerceIn(0, 800)) }; toast(ctx, tr("Lyrics timing adjusted", "வரிகளின் நேரம் சரிசெய்யப்பட்டது")) }) {
+                    Text(T("Match lyrics to what I hear", "நான் கேட்பதற்கு வரிகளைப் பொருத்து"))
+                }
             }
         }
     }

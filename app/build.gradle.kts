@@ -10,8 +10,8 @@ android {
         applicationId = "com.tripmic.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 8
-        versionName = "2.1.3"
+        versionCode = 9
+        versionName = "2.2.0"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
     // One fixed signing key for every build, so a new APK can be installed over the old one
@@ -34,6 +34,7 @@ android {
     // use the NDK that the build machine already has (avoids a download that can fail)
     System.getenv("ANDROID_NDK_LATEST_HOME")?.substringAfterLast('/')?.takeIf { it.isNotBlank() }?.let { ndkVersion = it }
     buildFeatures { compose = true }
+    testOptions { unitTests { isReturnDefaultValues = true } }
 }
 
 // Install test variant: store native libraries compressed (older style). Build with -PlegacyNative=true
@@ -54,6 +55,8 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20231013")
     implementation("androidx.media3:media3-exoplayer:1.4.1")
     implementation("com.google.mlkit:translate:17.0.3")
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")

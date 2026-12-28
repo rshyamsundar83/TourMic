@@ -2,6 +2,7 @@ package com.tripmic.app
 
 import android.content.Context
 import android.icu.text.Transliterator
+import android.net.ConnectivityManager
 import android.os.Handler
 import android.os.Looper
 import com.google.mlkit.common.model.DownloadConditions
@@ -10,6 +11,13 @@ import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -74,14 +82,28 @@ object Translit {
     }
 }
 
-/** Meaning in Tamil. Offline (after a one-time model download) for English, Hindi, Telugu, Kannada; others use the internet. */
+/**
+ * Meaning in Tamil (or any language). Fast path: web translation, several lines at the same time.
+ * Backups: a second free web service, then offline translation (after a one-time pack download).
+ */
 object Translate {
     private val offline = setOf("en", "ta", "hi", "te", "kn")
     private val clients = HashMap<String, Translator>()
-    private val main = Handler(Looper.getMainLooper())
+    private val main by lazy { Handler(Looper.getMainLooper()) }
+    private val pool: ExecutorService = Executors.newFixedThreadPool(6)
+    private val cache = ConcurrentHashMap<String, String>()
+    @Volatile private var appCtx: Context? = null
+    @Volatile var lastEngine = ""
+    @Volatile var lastError = ""
 
+    fun init(ctx: Context) { appCtx = ctx.applicationContext }
     fun offlineSupported(from: String, to: String) = from in offline && to in offline
 
+    private fun hasNetwork(): Boolean = try {
+        appCtx?.getSystemService(ConnectivityManager::class.java)?.activeNetwork != null
+    } catch (e: Exception) { true }
+
+    @Synchronized
     private fun client(from: String, to: String): Translator = clients.getOrPut("$from>$to") {
         Translation.getClient(TranslatorOptions.Builder().setSourceLanguage(from).setTargetLanguage(to).build())
     }
@@ -95,24 +117,87 @@ object Translate {
         } catch (e: Exception) { cb(null) }
     }
 
-    /** Unofficial web fallback (needs internet): used for languages the offline translator does not have, such as Malayalam. */
-    private fun web(text: String, from: String, to: String): String? = try {
-        val u = URL("https://translate.googleapis.com/translate_a/single?client=gtx&sl=$from&tl=$to&dt=t&q=" + URLEncoder.encode(text, "UTF-8"))
-        val c = u.openConnection() as HttpURLConnection
-        c.connectTimeout = 6000; c.readTimeout = 8000
-        c.setRequestProperty("User-Agent", "Mozilla/5.0")
-        if (c.responseCode != 200) null else {
-            val segs = JSONArray(c.inputStream.bufferedReader().readText()).getJSONArray(0)
-            val sb = StringBuilder()
-            for (i in 0 until segs.length()) sb.append(segs.getJSONArray(i).optString(0))
-            sb.toString().ifBlank { null }
-        }
+    private fun offlineBlocking(text: String, from: String, to: String): String? {
+        var res: String? = null
+        val latch = CountDownLatch(1)
+        mlKit(text, from, to) { r -> res = r; latch.countDown() }
+        latch.await(25, TimeUnit.SECONDS)
+        return res
+    }
+
+    private fun httpGet(url: String, ua: String): String? = try {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.connectTimeout = 3500; c.readTimeout = 5000
+        c.setRequestProperty("User-Agent", ua)
+        if (c.responseCode == 200) c.inputStream.bufferedReader().readText() else null
     } catch (e: Exception) { null }
 
+    /** [[["translated","original",...],...],...] */
+    fun parseGtx(body: String): String? = try {
+        val segs = JSONArray(body).getJSONArray(0)
+        val sb = StringBuilder()
+        for (i in 0 until segs.length()) sb.append(segs.getJSONArray(i).optString(0, ""))
+        sb.toString().trim().ifBlank { null }
+    } catch (e: Exception) { null }
+
+    /** {"responseData":{"translatedText":"..."},"responseStatus":200} */
+    fun parseMyMemory(body: String): String? = try {
+        val j = JSONObject(body)
+        val t = j.getJSONObject("responseData").optString("translatedText", "")
+        if (j.optInt("responseStatus", 200) != 200 || t.contains("MYMEMORY WARNING", true) || t.isBlank()) null else t
+    } catch (e: Exception) { null }
+
+    private fun gtx(text: String, from: String, to: String): String? =
+        httpGet("https://translate.googleapis.com/translate_a/single?client=gtx&sl=$from&tl=$to&dt=t&q=" + URLEncoder.encode(text, "UTF-8"), "Mozilla/5.0")?.let { parseGtx(it) }
+
+    private fun myMemory(text: String, from: String, to: String): String? =
+        httpGet("https://api.mymemory.translated.net/get?q=" + URLEncoder.encode(text, "UTF-8") + "&langpair=$from|$to", "TripMic/1.0")?.let { parseMyMemory(it) }
+
+    /** Rejects answers that are just the input again, or still mostly in the source script. */
+    fun looksTranslated(src: String, out: String, from: String, to: String): Boolean {
+        if (out.isBlank() || out.trim().equals(src.trim(), true)) return false
+        if (from != "en") {
+            val letters = out.count { it.isLetter() }
+            if (letters > 0 && out.count { Script.langOf(it) == from } * 100 / letters > 60) return false
+        }
+        return true
+    }
+
+    /** Blocking: call from a background thread. */
+    fun translateNow(text: String, from: String, to: String): String? {
+        val t = text.trim()
+        if (t.isEmpty() || from == to) return text
+        val key = "$from>$to|$t"
+        cache[key]?.let { return it }
+        val offlineOnly = ConfigRepo.config.value.offlineOnly
+        val engines = ArrayList<Pair<String, () -> String?>>()
+        if (!offlineOnly && hasNetwork()) {
+            engines.add("web" to { gtx(t, from, to) })
+            engines.add("web2" to { myMemory(t, from, to) })
+        }
+        if (offlineSupported(from, to)) engines.add("offline" to { offlineBlocking(t, from, to) })
+        if (engines.isEmpty()) { lastError = "no internet and no offline pack for $from"; return null }
+        for ((name, run) in engines) {
+            val r = try { run() } catch (e: Exception) { null }
+            if (r != null && looksTranslated(t, r, from, to)) { cache[key] = r; lastEngine = name; lastError = ""; return r }
+        }
+        lastError = "all engines failed for $from>$to"
+        return null
+    }
+
     fun translate(text: String, from: String, to: String, cb: (String?) -> Unit) {
-        if (text.isBlank() || from == to) { cb(text); return }
-        val viaWeb = { Thread { val r = web(text, from, to); main.post { cb(r) } }.start() }
-        if (offlineSupported(from, to)) mlKit(text, from, to) { r -> if (r != null) cb(r) else viaWeb() } else viaWeb()
+        pool.execute { val r = translateNow(text, from, to); main.post { cb(r) } }
+    }
+
+    /** Many lines at once (6 in parallel). [onLine] is called as soon as each line is done. */
+    fun translateAll(lines: List<String>, from: (String) -> String, to: String, onLine: (Int, String) -> Unit, onDone: () -> Unit) {
+        if (lines.isEmpty()) { main.post { onDone() }; return }
+        val left = AtomicInteger(lines.size)
+        for ((i, l) in lines.withIndex()) pool.execute {
+            val r = if (l.isBlank()) "" else (translateNow(l, from(l), to) ?: "")
+            main.post { onLine(i, r) }
+            if (left.decrementAndGet() == 0) main.post { onDone() }
+        }
     }
 
     suspend fun translateSuspend(text: String, from: String, to: String): String? =
@@ -135,7 +220,7 @@ object Translate {
 
 /** Tamil meaning of lyric lines, saved so it opens offline next time. */
 object MeaningStore {
-    private fun dir(ctx: Context) = File(ctx.filesDir, "lyrics_ta").apply { mkdirs() }
+    private fun dir(ctx: Context) = File(ctx.filesDir, "lyrics_ta2").apply { mkdirs() }
     private fun key(t: String) = t.lowercase().filter { it.isLetterOrDigit() }.ifEmpty { "untitled" }
     fun load(ctx: Context, title: String): List<String>? =
         File(dir(ctx), key(title) + ".txt").takeIf { it.exists() }?.readText()?.split("\n")
@@ -144,14 +229,14 @@ object MeaningStore {
     private val prefix = Regex("^(AB|A|B):\\s*")
     fun clean(t: String) = prefix.replace(t, "")
 
-    /** Translates line by line. [onLine] is called as soon as each line is ready. */
+    /** Translates every line in parallel. [src] = "auto" detects the language of each line separately. */
     suspend fun translateAll(ctx: Context, title: String, lines: List<String>, src: String, onLine: (Int, String) -> Unit): List<String> {
-        val out = ArrayList<String>()
-        for ((i, l) in lines.withIndex()) {
-            val r = if (l.isBlank()) "" else Translate.translateSuspend(clean(l), src, "ta") ?: ""
-            out.add(r); onLine(i, r)
+        val out = Array(lines.size) { "" }
+        suspendCancellableCoroutine<Unit> { cont ->
+            Translate.translateAll(lines.map { clean(it) }, { l -> Script.lineLang(l, src) }, "ta",
+                { i, r -> out[i] = r; onLine(i, r) }) { if (cont.isActive) cont.resume(Unit) }
         }
-        if (out.any { it.isNotBlank() }) save(ctx, title, out)
-        return out
+        if (out.any { it.isNotBlank() }) save(ctx, title, out.toList())
+        return out.toList()
     }
 }

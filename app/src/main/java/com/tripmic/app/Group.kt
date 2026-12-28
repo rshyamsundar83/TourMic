@@ -68,12 +68,23 @@ class RemoteSinger(val id: Int, var name: String, val ip: String, val out: Buffe
     @Volatile var recv = 0
     @Volatile var lost = 0
     @Volatile var lossPct = 0
+    @Volatile var reverbPct = 0
+    @Volatile var bass = 0
+    @Volatile var treble = 0
+    @Volatile var rGain = 0        // remote mic settings chosen by the host (0 / -1 = singer's own)
+    @Volatile var rLoud = -1
+    @Volatile var rNoise = -1
+    val hp = Biquad().also { it.highpass(48000, 100.0) }
+    val lo = Biquad()
+    val hi = Biquad()
+    val rev = Reverb()
     var curGain = 1f
     var tmp = FloatArray(1024)
     var rms = 0f
 }
 
-data class SingerUi(val id: Int, val name: String, val level: Float, val gainPct: Int, val muted: Boolean, val loss: Int, val solo: Boolean)
+data class SingerUi(val id: Int, val name: String, val level: Float, val gainPct: Int, val muted: Boolean, val loss: Int, val solo: Boolean,
+    val reverb: Int = 0, val bass: Int = 0, val treble: Int = 0, val rGain: Int = 0, val rLoud: Int = -1, val rNoise: Int = -1)
 
 /** The phone that is connected to the speaker: mixes every guest singer into the sound. */
 object GroupHost {
@@ -147,7 +158,7 @@ object GroupHost {
     }
 
     private fun refresh() {
-        singers.value = map.values.sortedBy { it.id }.map { SingerUi(it.id, it.name, it.level, it.gainPct, it.muted, it.lossPct, soloId == it.id) }
+        singers.value = map.values.sortedBy { it.id }.map { SingerUi(it.id, it.name, it.level, it.gainPct, it.muted, it.lossPct, soloId == it.id, it.reverbPct, it.bass, it.treble, it.rGain, it.rLoud, it.rNoise) }
     }
 
     private fun send(s: RemoteSinger, j: JSONObject) {
@@ -235,7 +246,14 @@ object GroupHost {
             if (autoMix && maxRms > 0.01f && s.rms < 0.25f * maxRms) target *= 0.3f
             s.curGain += (target - s.curGain) * 0.2f
             val g = s.curGain
-            for (i in 0 until n) mix[i] += s.tmp[i] * g
+            val tone = s.bass != 0 || s.treble != 0
+            for (i in 0 until n) {
+                var v = s.hp.process(s.tmp[i])
+                if (s.bass != 0) v = s.lo.process(v)
+                if (s.treble != 0) v = s.hi.process(v)
+                if (s.reverbPct > 0) v += s.rev.process(v) * s.reverbPct / 100f * 1.5f
+                mix[i] += v * g
+            }
         }
         for (i in 0 until n) out[i] = (softLimit(out[i] / 32768f + mix[i]) * 32767f).toInt().coerceIn(-32768, 32767).toShort()
     }
@@ -252,6 +270,24 @@ object GroupHost {
         val st = JSONObject().put("t", "state").put("title", title).put("artist", info?.artist ?: "")
             .put("pos", info?.posMs ?: 0L).put("playing", info?.playing ?: false)
         for (s in map.values) send(s, st)
+        refresh()
+    }
+
+    /** Sound of one singer, shaped by the host. */
+    fun setTone(id: Int, reverb: Int, bass: Int, treble: Int) {
+        map[id]?.let {
+            it.reverbPct = reverb
+            if (it.bass != bass) { it.bass = bass; it.lo.peaking(48000, 120.0, 0.8, bass.toDouble()) }
+            if (it.treble != treble) { it.treble = treble; it.hi.peaking(48000, 6000.0, 0.8, treble.toDouble()) }
+        }
+        refresh()
+    }
+
+    /** The host changes the microphone settings on a guest's phone: sensitivity %, loudness 0..3, noise 0 off / 1 normal / 2 AI (-1 = leave as the guest has it). */
+    fun setRemote(id: Int, gain: Int, loud: Int, noise: Int) {
+        val s = map[id] ?: return
+        s.rGain = gain; s.rLoud = loud; s.rNoise = noise
+        send(s, JSONObject().put("t", "cfg").put("gain", gain).put("loud", loud).put("noise", noise))
         refresh()
     }
 
@@ -290,6 +326,10 @@ object GroupGuest {
     val hostMsg = MutableStateFlow("")
     val hostMuted = MutableStateFlow(false)
     val rtt = MutableStateFlow(0)
+    val hostControls = MutableStateFlow(false)
+    @Volatile var remoteGain = 0
+    @Volatile var remoteLoud = -1
+    @Volatile var remoteNoise = -1
     @Volatile private var wantConn = false
     @Volatile private var lastHost = ""
     @Volatile private var lastName = ""
@@ -353,6 +393,10 @@ object GroupGuest {
                         "lyrics" -> lyrics.value = j.optString("text")
                         "msg" -> hostMsg.value = j.optString("text")
                         "mute" -> hostMuted.value = j.optBoolean("on")
+                        "cfg" -> {
+                            remoteGain = j.optInt("gain", 0); remoteLoud = j.optInt("loud", -1); remoteNoise = j.optInt("noise", -1)
+                            hostControls.value = remoteGain > 0 || remoteLoud >= 0 || remoteNoise >= 0
+                        }
                         "pong" -> rtt.value = ((System.nanoTime() - j.optLong("ts")) / 1_000_000L).toInt().coerceIn(0, 9999)
                     }
                 }

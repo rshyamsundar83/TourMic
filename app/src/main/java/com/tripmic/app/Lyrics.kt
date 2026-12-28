@@ -119,25 +119,39 @@ object LyricsFinder {
         if (c.responseCode == 200) c.inputStream.bufferedReader().readText() else null
     } catch (e: Exception) { null }
 
-    private fun search(q: String): String? {
+    /** Picks the best result: synced first, and among synced the one whose length is closest to the playing song. */
+    fun pick(body: String, durSec: Double): String? = try {
+        val a = JSONArray(body)
+        var bestSynced: String? = null; var bestDiff = Double.MAX_VALUE
+        var plain: String? = null
+        for (i in 0 until a.length()) {
+            val o = a.getJSONObject(i)
+            val sy = s(o, "syncedLyrics")
+            if (sy.isNotBlank()) {
+                val d = if (durSec > 0 && o.has("duration")) Math.abs(o.optDouble("duration", 0.0) - durSec) else 0.0
+                if (d < bestDiff) { bestDiff = d; bestSynced = sy }
+            } else if (plain == null) { val p = s(o, "plainLyrics"); if (p.isNotBlank()) plain = p }
+        }
+        bestSynced ?: plain
+    } catch (e: Exception) { null }
+
+    private fun search(q: String, durSec: Double): String? {
         val body = http("https://lrclib.net/api/search?q=" + URLEncoder.encode(q, "UTF-8")) ?: return null
-        return try {
-            val a = JSONArray(body)
-            var plain: String? = null
-            for (i in 0 until a.length()) {
-                val o = a.getJSONObject(i)
-                val sy = s(o, "syncedLyrics")
-                if (sy.isNotBlank()) return sy
-                if (plain == null) { val p = s(o, "plainLyrics"); if (p.isNotBlank()) plain = p }
-            }
-            plain
-        } catch (e: Exception) { null }
+        return pick(body, durSec)
     }
 
-    fun find(title: String, artist: String): String? {
+    fun find(title: String, artist: String, durMs: Long = 0L): String? {
+        val dur = durMs / 1000.0
         val c = TitleClean.candidates(title, artist)
-        for ((t, a) in c) if (a.isNotBlank()) { val r = LyricsStore.fetch(t, a); if (r != null) return r }
-        for ((t, a) in c) { val r = search("$t $a".trim()); if (r != null) return r }
-        return null
+        var plain: String? = null
+        for ((t, a) in c) if (a.isNotBlank()) {
+            val r = LyricsStore.fetch(t, a)
+            if (r != null) { if (r.contains(Regex("\\[\\d{1,3}:\\d{2}"))) return r else if (plain == null) plain = r }
+        }
+        for ((t, a) in c) {
+            val r = search("$t $a".trim(), dur)
+            if (r != null) { if (r.contains(Regex("\\[\\d{1,3}:\\d{2}"))) return r else if (plain == null) plain = r }
+        }
+        return plain
     }
 }

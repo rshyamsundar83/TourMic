@@ -29,6 +29,12 @@ object Script {
         return counts.maxByOrNull { it.value }?.key ?: "en"
     }
 
+    /** Language of one lyric line: Indian scripts are recognised by themselves; the chosen language only matters for Latin letters. */
+    fun lineLang(text: String, forced: String): String {
+        val d = detect(text)
+        return if (d != "en") d else if (forced == "auto") "en" else forced
+    }
+
     /** Splits text into runs (text, language tag) so each run is spoken with the right voice. */
     fun split(text: String): List<Pair<String, String>> {
         val out = ArrayList<Pair<String, String>>()
